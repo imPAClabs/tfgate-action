@@ -17,8 +17,9 @@
 
 name: 'imPAC tfgate — Terraform plan gate'
 description: >-
-  Evaluate a terraform plan against the live policies on your imPAC deployment — including your
-  custom rules — and gate the pipeline on the verdict.
+  Gate the pipeline on an infrastructure-as-code change: a Terraform plan, or on a V2 deployment a
+  CloudFormation template or change set or a Pulumi preview or stack export, evaluated against the
+  live policies on your imPAC deployment, including your custom rules.
 author: 'imPAC Labs'
 
 branding:
@@ -45,9 +46,51 @@ inputs:
       Keycloak elsewhere (the Pipeline Keys tab shows the exact URL). Must be https.
     required: false
     default: ''
+  iac-kind:
+    description: >-
+      What is being gated: terraform (the default) | cloudformation-template |
+      cloudformation-change-set | pulumi-preview | pulumi-stack. Every kind but terraform needs a V2
+      deployment; the pulumi kinds need a server with Pulumi support.
+    required: false
+    default: 'terraform'
   plan-json:
-    description: 'Path to `terraform show -json` output.'
-    required: true
+    description: >-
+      Path to `terraform show -json` output. Required with iac-kind terraform; ignored, with one
+      notice, for any other kind (those read iac-file).
+    required: false
+    default: ''
+  iac-file:
+    description: >-
+      Path of the input file for every iac-kind but terraform: the template (JSON or YAML), the
+      `aws cloudformation describe-change-set --include-property-values --output json` output,
+      the `pulumi preview --json` output, or the `pulumi stack export` output.
+    required: false
+    default: ''
+  cfn-parameters:
+    description: >-
+      cloudformation-template only, optional. Path of the deploy-time parameter values: the JSON
+      list of {ParameterKey, ParameterValue} objects `aws cloudformation create-stack --parameters`
+      reads. Never quoted in the action's own messages; NoEcho values may travel in it.
+    required: false
+    default: ''
+  aws-account:
+    description: >-
+      CloudFormation only. The AWS account ID the template deploys to (required with
+      cloudformation-template); for a change set, an optional cross-check against its stack ARN.
+    required: false
+    default: ''
+  aws-region:
+    description: >-
+      CloudFormation only. The AWS region the template deploys to (required with
+      cloudformation-template); for a change set, an optional cross-check against its stack ARN.
+    required: false
+    default: ''
+  aws-partition:
+    description: >-
+      CloudFormation only. The AWS partition; a template uses `aws` when this is blank. For a change
+      set it is sent only when set, as a cross-check against its stack ARN.
+    required: false
+    default: ''
   source-dir:
     description: >-
       Root of the terraform source to scan for file:line locations. Findings carry a resource
@@ -136,7 +179,13 @@ runs:
         INPUT_API_URL: ${{ inputs.api-url }}
         INPUT_PIPELINE_KEY: ${{ inputs.pipeline-key }}
         INPUT_TOKEN_URL: ${{ inputs.token-url }}
+        INPUT_IAC_KIND: ${{ inputs.iac-kind }}
         INPUT_PLAN_JSON: ${{ inputs.plan-json }}
+        INPUT_IAC_FILE: ${{ inputs.iac-file }}
+        INPUT_CFN_PARAMETERS: ${{ inputs.cfn-parameters }}
+        INPUT_AWS_ACCOUNT: ${{ inputs.aws-account }}
+        INPUT_AWS_REGION: ${{ inputs.aws-region }}
+        INPUT_AWS_PARTITION: ${{ inputs.aws-partition }}
         INPUT_SOURCE_DIR: ${{ inputs.source-dir }}
         INPUT_BLOCK_ON: ${{ inputs.block-on }}
         INPUT_FRAMEWORKS: ${{ inputs.frameworks }}

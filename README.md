@@ -1,11 +1,13 @@
 # imPAC tfgate
 
-Gate Terraform plans against the live policies on **your** imPAC deployment.
+Gate infrastructure-as-code changes against the live policies on **your** imPAC deployment: a
+Terraform plan, or on a V2 deployment a CloudFormation template or change set, or a Pulumi preview
+or stack export ([Other IaC kinds](#other-iac-kinds)).
 
-tfgate is a thin client. It uploads your `terraform show -json` output to your own imPAC
-deployment, the deployment evaluates the plan against the policies currently active there — the
-imPAC rule corpus *and* any custom rules your team has written — and the verdict, the JSON report
-and the SARIF come back to the pipeline. Nothing about the judgment happens on the runner, so
+tfgate is a thin client. It uploads your `terraform show -json` output (or the other kind's file)
+to your own imPAC deployment, the deployment evaluates it against the policies currently active
+there — the imPAC rule corpus *and* any custom rules your team has written — and the verdict, the
+JSON report and the SARIF come back to the pipeline. Nothing about the judgment happens on the runner, so
 there is no rule corpus baked into a binary to go stale and no second place to configure severity
 floors: the gate and the imPAC console are the same evaluator reading the same rules.
 
@@ -21,7 +23,8 @@ only the wrapper differs.
   `CI_SCANNER`: it can submit plans for evaluation and read back its own results, nothing else.
   Store it as a CI secret — a repository/organisation secret on GitHub, a **masked and protected**
   CI/CD variable on GitLab. Never a literal in a pipeline file.
-- A runner with `curl` and `python3`. The client is bash plus the Python 3 standard library only.
+- A runner with `curl` and `python3`. The client is bash plus the Python 3 standard library only
+  (and, on GitHub, `od` and `/dev/urandom`, which every hosted runner has).
 
 **V1 and V2 deployments.** The action works with both. A V2 (Keycloak-based) deployment's pipeline
 key looks like `<client_id>:<secret>`; the action spots the colon, exchanges the key for a
@@ -92,7 +95,13 @@ annotations still carry the whole verdict.
 | `api-url` | yes | — | Base URL of your imPAC deployment; must be https (see TLS above). The action appends the gate paths itself. |
 | `pipeline-key` | yes | — | `CI_SCANNER`-scoped imPAC pipeline key. Pass from a secret. V2 keys are `<client_id>:<secret>`. |
 | `token-url` | no | `<api-url>/realms/impac/protocol/openid-connect/token` | V2 only. Token endpoint for the pipeline key; must be https. |
-| `plan-json` | yes | — | Path to `terraform show -json` output. |
+| `iac-kind` | no | `terraform` | What is gated: `terraform`, `cloudformation-template`, `cloudformation-change-set`, `pulumi-preview`, `pulumi-stack`. See [Other IaC kinds](#other-iac-kinds). |
+| `plan-json` | with `terraform` | — | Path to `terraform show -json` output. Ignored, with one notice, for any other kind. |
+| `iac-file` | with every other kind | — | Path of the input file for the non-Terraform kinds. Refused with `terraform`. |
+| `cfn-parameters` | no | — | `cloudformation-template` only: deploy-time parameter values file. Its contents are never in the action's own messages (see [What is printed](#other-iac-kinds)). |
+| `aws-account` | with `cloudformation-template` | — | Account the template deploys to. Optional cross-check for a change set; refused for other kinds. |
+| `aws-region` | with `cloudformation-template` | — | Region the template deploys to. Optional cross-check for a change set; refused for other kinds. |
+| `aws-partition` | no | `aws` for a template | Partition. For a change set it is sent only when set, as a cross-check; refused for other kinds. |
 | `source-dir` | no | `.` | Terraform source root, scanned to resolve `file:line` for annotations. Point it at the directory whose `.tf` files produced the plan. |
 | `block-on` | no | `high` | Block on findings at or above this severity: `critical`, `high`, `medium`, `low`. |
 | `frameworks` | no | — | Comma-separated framework ids to scope the report to. |
@@ -153,12 +162,22 @@ terraform-gate:
 
 Set these under `variables:` on your `terraform-gate` job, or globally.
 
+Set `IMPAC_AWS_ACCOUNT`, `IMPAC_AWS_REGION` and `IMPAC_AWS_PARTITION` on the CloudFormation job itself,
+never as project or group CI/CD variables: a Terraform job refuses them, so a group-level value
+would make every Terraform gate in the group exit 2.
+
 | Variable | Default | Description |
 |---|---|---|
 | `IMPAC_API_URL` | — | **Required.** Base URL of your imPAC deployment. |
 | `IMPAC_PIPELINE_KEY` | — | **Required.** Set as a masked, protected CI/CD variable — never in the YAML. |
 | `IMPAC_TOKEN_URL` | — | V2 only. Token endpoint override; blank uses `<api-url>/realms/impac/protocol/openid-connect/token`. |
-| `IMPAC_PLAN_JSON` | `plan.json` | Path to the plan JSON, passed in as an artifact from the plan job. |
+| `IMPAC_IAC_KIND` | `terraform` | As `iac-kind`. |
+| `IMPAC_PLAN_JSON` | `plan.json` | Path to the plan JSON, passed in as an artifact from the plan job. Ignored, with one notice, for any other kind. |
+| `IMPAC_IAC_FILE` | — | As `iac-file`. |
+| `IMPAC_CFN_PARAMETERS` | — | As `cfn-parameters`. |
+| `IMPAC_AWS_ACCOUNT` | — | As `aws-account`. |
+| `IMPAC_AWS_REGION` | — | As `aws-region`. |
+| `IMPAC_AWS_PARTITION` | — | As `aws-partition`. |
 | `IMPAC_SOURCE_DIR` | `.` | Terraform source root, for resolving findings to `file:line`. |
 | `IMPAC_BLOCK_ON` | `high` | Severity floor that blocks: `critical`, `high`, `medium`, `low`. |
 | `IMPAC_FRAMEWORKS` | — | Comma-separated framework ids to scope the report to. |
@@ -186,6 +205,46 @@ place as the scripts, so the check proves the three files belong together (a tru
 download fails closed), not where they came from: whoever controls what `IMPAC_CLIENT_BASE` serves
 at `IMPAC_CLIENT_REF` can replace all three consistently. Pin a tag, and point a mirror only at a
 source you control.
+
+---
+
+## Other IaC kinds
+
+`iac-kind` (GitLab: `IMPAC_IAC_KIND`) picks what is gated. Every kind but `terraform` reads its
+input from `iac-file` (`IMPAC_IAC_FILE`) and needs it: without one the gate exits 2. `plan-json` is
+then ignored, and the log carries one notice saying so (the GitLab template sets `IMPAC_PLAN_JSON`
+to `plan.json` for every job, so it is usually present). `terraform` refuses `iac-file`. Any other
+input that does not apply to the kind is refused with exit 2 rather than ignored.
+
+The action wraps the file in a small JSON envelope that names the kind and carries the file verbatim,
+checks locally what it can (the file exists, is not empty, is at most 64 MiB, is UTF-8, and is JSON
+where the kind is JSON; a parameters file is a JSON list of objects with `ParameterKey`), and
+uploads that.
+
+**What is printed.** The action never prints the credentials it holds (see
+[How failures are reported](#how-failures-are-reported)), and its own messages never print the
+input file's contents or parameter values: a local check that fails names the file, not what is in
+it. The server's report is another matter. The console text, the annotations, `report.json` and
+`report.sarif` show what the server returns, and that can include values from your input (a
+finding's observed values, for example), so keep those artifacts where you would keep the input.
+
+**Server version.** These kinds need a V2 deployment (a `<client_id>:<secret>` pipeline key). With
+a V1 key the action refuses them before contacting the server. A V2 deployment whose server predates
+these kinds refuses the upload at preflight (`no format_version`) and the gate exits 2 — never a
+pass. The `pulumi-*` kinds also need a server with Pulumi support; a server without it answers
+"not supported in this version", which is exit 2.
+
+| `iac-kind` | `iac-file` holds | Also needs | Refuses | Findings anchored |
+|---|---|---|---|---|
+| `cloudformation-template` | the template, JSON or YAML | `aws-account`, `aws-region` (`cfn-parameters`, `aws-partition` optional) | — | to the logical ID's line in the template |
+| `cloudformation-change-set` | `aws cloudformation describe-change-set --include-property-values --output json` | — (`aws-*` optional, cross-checked against the stack ARN) | `cfn-parameters` | no |
+| `pulumi-preview` | `pulumi preview --json` | — | `cfn-parameters`, `aws-*` | no |
+| `pulumi-stack` | `pulumi stack export` | — | `cfn-parameters`, `aws-*` | no |
+
+A nested stack (an `AWS::CloudFormation::Stack` resource) is not expanded and its resources are not
+judged: gate each nested stack's own template or change set. Produce the Pulumi files without
+`--show-secrets`. Recipes, with a GitHub and a GitLab job for each kind:
+[docs/IAC_KINDS.md](docs/IAC_KINDS.md).
 
 ---
 
@@ -264,7 +323,8 @@ The exit contract is frozen and is public API.
 **The gate fails closed.** Exit 0 happens in exactly one circumstance: the server returned a
 completed evaluation with a `PASS` verdict. Everything else that is not a clean `BLOCKED` is
 exit 2 — a timeout, an unreachable API, a rejected or expired pipeline key, any non-2xx response,
-a server-side evaluation failure, or a response that does not satisfy the contract. Each exits
+a server-side evaluation failure, a server that does not support the requested `iac-kind`, or a
+response that does not satisfy the contract. Each exits
 with a message naming what happened.
 
 Never collapse 1 and 2. Treat every non-zero as a policy failure and a corrupt plan file reads as
@@ -279,6 +339,11 @@ unevaluated plan sails through, silently. On GitLab, leave `allow_failure` at it
 `action.yml`, the GitLab template and the scripts under `scripts/` are licensed under Apache-2.0
 (see `LICENSE`). The imPAC platform that performs the evaluation, and the rule corpus it applies,
 are not covered by that license and are provided under imPAC's commercial terms. See `NOTICE`.
+
+## Tests
+
+`python3 -m unittest discover -s tests -v` from the repository root. Offline and standard library
+only: a local stub server on 127.0.0.1 stands in for the gate API.
 
 ## Support
 

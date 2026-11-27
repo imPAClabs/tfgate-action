@@ -44,6 +44,30 @@ POLL_INTERVAL_SECONDS="${INPUT_POLL_INTERVAL_SECONDS:-10}"
 REPORT_PATH="${INPUT_REPORT_PATH:-report.json}"
 SARIF_PATH="${INPUT_SARIF_PATH:-report.sarif}"
 
+# WHICH INPUT. `terraform` (the default) uploads the plan JSON exactly as before. Every other kind
+# uploads a gate input envelope instead: one JSON object that names the kind and carries the input
+# file's bytes as a string, built below with the Python standard library:
+#
+#   {"impac_gate_input": 1, "kind": "...", "document": "<file bytes>",
+#    "parameters": "<parameters file bytes>",              (cloudformation-template only, optional)
+#    "context": {"account": "...", "region": "...", "partition": "..."}}   (CloudFormation only)
+#
+# A body without impac_gate_input is a Terraform plan, so the Terraform path is untouched by this.
+IAC_KIND="${INPUT_IAC_KIND:-terraform}"
+# The input file for every kind but terraform (whose input stays plan-json).
+IAC_FILE="${INPUT_IAC_FILE:-}"
+# cloudformation-template only: deploy-time parameter values, the JSON list of
+# {ParameterKey, ParameterValue} objects `aws cloudformation create-stack --parameters` reads.
+# NoEcho values travel in this file, so no message below ever prints its contents.
+CFN_PARAMETERS="${INPUT_CFN_PARAMETERS:-}"
+# Where the template deploys: required for cloudformation-template. A change set names its own
+# stack ARN, so for a change set these are an optional cross-check the server applies.
+AWS_ACCOUNT="${INPUT_AWS_ACCOUNT:-}"
+AWS_REGION="${INPUT_AWS_REGION:-}"
+# Blank on purpose: a template defaults it to "aws" below, and a change set sends it only when it
+# was set, so a default can never fail the cross-check against a stack in another partition.
+AWS_PARTITION="${INPUT_AWS_PARTITION:-}"
+
 # AUTH MODE.
 #
 # The key's shape picks the platform, so the same action works against both:
@@ -746,9 +770,56 @@ case "$CREDENTIAL_RC" in
     5) die_fixed "pipeline-key looks like a V2 key but is not '<client_id>:<secret>'" ;;
     *) die_fixed "pipeline-key could not be checked before use: python3 could not run scripts/render.py" ;;
 esac
-[ -n "$PLAN_JSON" ]    || die_fixed "plan-json is empty"
-[ -f "$PLAN_JSON" ]    || die "plan file '$PLAN_JSON' does not exist — did 'terraform show -json' run?"
-[ -s "$PLAN_JSON" ]    || die "plan file '$PLAN_JSON' is empty"
+
+case "$IAC_KIND" in
+    terraform|cloudformation-template|cloudformation-change-set|pulumi-preview|pulumi-stack) ;;
+    *) die "iac-kind must be one of terraform|cloudformation-template|cloudformation-change-set|pulumi-preview|pulumi-stack, got '$IAC_KIND'" ;;
+esac
+
+# Exactly the input the kind needs. An input that does not apply to the kind is refused: the user
+# meant something by it, and gating a different file than the one they named is worse than
+# stopping. The one exception is plan-json on a non-Terraform kind, which is ignored with a notice
+# (below): the GitLab template sets IMPAC_PLAN_JSON for every job, and iac-file names the input.
+refuse_for_kind() {
+    # $1 = input name, $2 = its value
+    [ -z "$2" ] || die_fixed "$1 does not apply to iac-kind ${IAC_KIND}; remove it"
+}
+if [ "$IAC_KIND" = terraform ]; then
+    [ -z "$IAC_FILE" ] || die_fixed "iac-file is for the non-Terraform kinds; with iac-kind terraform the plan goes in plan-json"
+    refuse_for_kind cfn-parameters "$CFN_PARAMETERS"
+    refuse_for_kind aws-account "$AWS_ACCOUNT"
+    refuse_for_kind aws-region "$AWS_REGION"
+    refuse_for_kind aws-partition "$AWS_PARTITION"
+    [ -n "$PLAN_JSON" ]    || die_fixed "plan-json is empty"
+    [ -f "$PLAN_JSON" ]    || die "plan file '$PLAN_JSON' does not exist — did 'terraform show -json' run?"
+    [ -s "$PLAN_JSON" ]    || die "plan file '$PLAN_JSON' is empty"
+else
+    [ -n "$IAC_FILE" ]  || die_fixed "iac-kind ${IAC_KIND} needs iac-file: the path of the input file"
+    # iac-file wins. plan-json is ignored rather than refused because the GitLab template defaults
+    # IMPAC_PLAN_JSON to plan.json for every job; one notice says so, and the plan is never read.
+    if [ -n "$PLAN_JSON" ]; then
+        notice "plan-json is ignored for iac-kind ${IAC_KIND}: this kind reads iac-file"
+        PLAN_JSON=""
+    fi
+    [ -f "$IAC_FILE" ]  || die "iac-file '$IAC_FILE' does not exist"
+    [ -s "$IAC_FILE" ]  || die "iac-file '$IAC_FILE' is empty"
+    case "$IAC_KIND" in
+        cloudformation-template)
+            [ -n "$AWS_ACCOUNT" ] || die_fixed "iac-kind cloudformation-template needs aws-account: a template does not say which account it deploys to"
+            [ -n "$AWS_REGION" ]  || die_fixed "iac-kind cloudformation-template needs aws-region: a template does not say which region it deploys to"
+            if [ -n "$CFN_PARAMETERS" ]; then
+                [ -f "$CFN_PARAMETERS" ] || die "cfn-parameters file '$CFN_PARAMETERS' does not exist"
+                [ -s "$CFN_PARAMETERS" ] || die "cfn-parameters file '$CFN_PARAMETERS' is empty"
+            fi ;;
+        cloudformation-change-set)
+            [ -z "$CFN_PARAMETERS" ] || die_fixed "cfn-parameters applies to a template; a change set already carries the parameter values CloudFormation resolved" ;;
+        pulumi-preview|pulumi-stack)
+            refuse_for_kind cfn-parameters "$CFN_PARAMETERS"
+            refuse_for_kind aws-account "$AWS_ACCOUNT"
+            refuse_for_kind aws-region "$AWS_REGION"
+            refuse_for_kind aws-partition "$AWS_PARTITION" ;;
+    esac
+fi
 
 case "$BLOCK_ON" in
     critical|high|medium|low) ;;
@@ -773,6 +844,12 @@ case "$PIPELINE_KEY" in
     *)   AUTH_MODE=v1; GATE_PATH="/it/v3/gate/evaluations" ;;
 esac
 GATE_BASE="${API_URL}${GATE_PATH}"
+
+# V1 deployments judge Terraform plans only. Refuse here, before any network call, rather than
+# upload an envelope a V1 server would read as a malformed plan.
+if [ "$AUTH_MODE" = v1 ] && [ "$IAC_KIND" != terraform ]; then
+    die_fixed "iac-kind ${IAC_KIND}: this IaC kind needs a V2 deployment (a '<client_id>:<secret>' pipeline key and /api/v4). V1 (/it/v3) deployments gate Terraform plans only"
+fi
 
 if [ "$AUTH_MODE" = v2 ]; then
     TOKEN_URL="${TOKEN_URL:-${API_URL}/realms/impac/protocol/openid-connect/token}"
@@ -875,18 +952,187 @@ sys.stdout.write(str(lifetime))
     TOKEN_EXPIRES_AT=$(( now + lifetime - margin ))
 }
 
-PLAN_SIZE=$(python3 -I -c 'import os,sys; sys.stdout.write(str(os.path.getsize(sys.argv[1])))' "$PLAN_JSON" 2>/dev/null) \
-    || die "could not size the plan file '$PLAN_JSON'"
-[ "$PLAN_SIZE" -le "$MAX_PLAN_BYTES" ] \
-    || die_fixed "plan file is ${PLAN_SIZE} bytes, over the ${MAX_PLAN_BYTES}-byte server limit"
+# What gets uploaded: the plan file itself for terraform, the envelope for every other kind.
+UPLOAD_FILE="$PLAN_JSON"
+if [ "$IAC_KIND" != terraform ]; then
+    UPLOAD_FILE="${WORK_DIR}/gate-input.json"
+    # Build the envelope. Files are read as bytes and decoded as strict UTF-8, so the document
+    # string is the file verbatim (no newline translation, no locale encoding). Every failure
+    # prints a fixed message naming the file, never its contents: NoEcho parameter values and
+    # template literals can be credentials. stderr is discarded so no traceback can quote input.
+    ENVELOPE_ERR=$(GE_KIND="$IAC_KIND" \
+        GE_FILE="$IAC_FILE" \
+        GE_PARAMETERS="$CFN_PARAMETERS" \
+        GE_ACCOUNT="$AWS_ACCOUNT" \
+        GE_REGION="$AWS_REGION" \
+        GE_PARTITION="$AWS_PARTITION" \
+        GE_OUT="$UPLOAD_FILE" \
+        GE_MAX="$MAX_PLAN_BYTES" \
+        python3 -I -c '
+import json, os, sys
 
-# A plan that is not valid JSON would be rejected by the server after a pointless upload, and the
-# resulting 4xx would read like an imPAC outage rather than a broken pipeline step. The usual
-# cause is `terraform show -json` output polluted by the setup-terraform wrapper's stdout.
-python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$PLAN_JSON" 2>/dev/null \
-    || die "plan file '$PLAN_JSON' is not valid JSON — if you use hashicorp/setup-terraform, set terraform_wrapper: false"
+# What is being processed right now, so that even an unexpected failure names the file that
+# caused it. The message never quotes the file: its values can be credentials.
+STAGE = ["iac-file", os.environ["GE_FILE"]]
 
-log "imPAC tfgate: evaluating '${PLAN_JSON}' (${PLAN_SIZE} bytes) on ${API_URL}"
+def fail(message):
+    sys.stdout.write(message)
+    sys.exit(3)
+
+def no_constants(name):
+    # NaN, Infinity and -Infinity are not JSON; the server parser refuses them, so refuse here.
+    raise ValueError("non-finite number")
+
+MAX_BYTES = int(os.environ["GE_MAX"])
+
+def too_big(what, path, size):
+    fail("the {0} \x27{1}\x27 is {2} bytes, over the {3}-byte server limit".format(what, path, size, MAX_BYTES))
+
+def read_text(path, what):
+    STAGE[:] = [what, path]
+    try:
+        with open(path, "rb") as fh:
+            # Sized before it is read, and never read past the limit (the file could still grow):
+            # the envelope holds the whole file, so a file over the limit can only fail.
+            size = os.fstat(fh.fileno()).st_size
+            if size > MAX_BYTES:
+                too_big(what, path, size)
+            raw = fh.read(MAX_BYTES + 1)
+    except OSError:
+        fail("could not read the {0} \x27{1}\x27".format(what, path))
+    if len(raw) > MAX_BYTES:
+        too_big(what, path, "more than {0}".format(MAX_BYTES))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        fail("the {0} \x27{1}\x27 is not UTF-8 text".format(what, path))
+    if not text.strip():
+        fail("the {0} \x27{1}\x27 is empty".format(what, path))
+    return text
+
+def json_values(text):
+    """Parse one or more JSON values written back to back (describe-change-set pages
+    concatenated in order). Raises ValueError on anything else."""
+    decoder = json.JSONDecoder(parse_constant=no_constants)
+    index, count = 0, 0
+    while True:
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        if index >= len(text):
+            return count
+        _, index = decoder.raw_decode(text, index)
+        count += 1
+
+PARAMETER_FIELDS = ("ParameterKey", "ParameterValue", "UsePreviousValue", "ResolvedValue")
+
+def parameters_problem(entries):
+    """The server checks of a parameters list, as fixed text naming entries by position only.
+    A JSON null for ParameterValue or UsePreviousValue counts as absent, as it does there."""
+    if not isinstance(entries, list):
+        return "is not a JSON list of parameter objects (the shape aws cloudformation create-stack --parameters reads)"
+    seen = set()
+    for number, entry in enumerate(entries):
+        where = "entry {0}: ".format(number)
+        if not isinstance(entry, dict):
+            return where + "must be an object"
+        if any(field not in PARAMETER_FIELDS for field in entry):
+            return where + "unexpected field; only ParameterKey, ParameterValue, UsePreviousValue and ResolvedValue are accepted"
+        key = entry.get("ParameterKey")
+        if not isinstance(key, str) or not key:
+            return where + "ParameterKey must be a non-empty string"
+        value = entry.get("ParameterValue")
+        if value is not None and not isinstance(value, str):
+            return where + "ParameterValue must be a JSON string"
+        previous = entry.get("UsePreviousValue")
+        if previous is not None and not isinstance(previous, bool):
+            return where + "UsePreviousValue must be true or false"
+        if previous and value is not None:
+            return where + "ParameterValue and UsePreviousValue=true are both set"
+        if not previous and value is None:
+            return where + "neither ParameterValue nor UsePreviousValue=true is set"
+        if key in seen:
+            return where + "its ParameterKey appears more than once"
+        seen.add(key)
+    return ""
+
+def main():
+    kind = os.environ["GE_KIND"]
+    path = os.environ["GE_FILE"]
+    document = read_text(path, "iac-file")
+
+    try:
+        if kind == "cloudformation-change-set":
+            # One describe-change-set document, or its pages concatenated in order.
+            json_values(document)
+        elif kind in ("pulumi-preview", "pulumi-stack"):
+            json.loads(document, parse_constant=no_constants)
+    except ValueError:
+        fail("iac-file \x27{0}\x27 is not valid JSON, which iac-kind {1} requires".format(path, kind))
+    # A template may be JSON or YAML, and YAML is not in the standard library: the server parses it.
+
+    envelope = {"impac_gate_input": 1, "kind": kind, "document": document}
+
+    parameters_path = os.environ.get("GE_PARAMETERS", "")
+    if parameters_path:
+        parameters = read_text(parameters_path, "cfn-parameters file")
+        try:
+            entries = json.loads(parameters, parse_constant=no_constants)
+        except ValueError:
+            entries = None
+        problem = parameters_problem(entries)
+        if problem:
+            separator = " " if problem.startswith("is ") else ", "
+            fail("cfn-parameters file \x27{0}\x27{1}{2}".format(parameters_path, separator, problem))
+        envelope["parameters"] = parameters
+
+    context = {}
+    for key, var in (("account", "GE_ACCOUNT"), ("region", "GE_REGION"), ("partition", "GE_PARTITION")):
+        if os.environ.get(var, ""):
+            context[key] = os.environ[var]
+    if kind == "cloudformation-template":
+        context.setdefault("partition", "aws")
+    if context:
+        envelope["context"] = context
+
+    STAGE[:] = ["gate input", os.environ["GE_OUT"]]
+    data = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with open(os.environ["GE_OUT"], "wb") as fh:
+        fh.write(data)
+
+try:
+    main()
+except SystemExit:
+    raise
+except BaseException:
+    # Anything unforeseen (a nesting depth the parser cannot follow, memory): name the file, not
+    # the error, whose text can quote input.
+    fail("could not build the gate input: processing the {0} \x27{1}\x27 failed (details withheld: "
+         "they can quote the file)".format(*STAGE))
+' 2>/dev/null)
+    ENVELOPE_RC=$?
+    [ "$ENVELOPE_RC" -eq 0 ] || die "${ENVELOPE_ERR:-could not build the gate input from iac-file '${IAC_FILE}'${CFN_PARAMETERS:+ and cfn-parameters file '${CFN_PARAMETERS}'}}"
+fi
+
+PLAN_SIZE=$(python3 -I -c 'import os,sys; sys.stdout.write(str(os.path.getsize(sys.argv[1])))' "$UPLOAD_FILE" 2>/dev/null) \
+    || die "could not size the plan file '$UPLOAD_FILE'"
+
+if [ "$IAC_KIND" = terraform ]; then
+    [ "$PLAN_SIZE" -le "$MAX_PLAN_BYTES" ] \
+        || die_fixed "plan file is ${PLAN_SIZE} bytes, over the ${MAX_PLAN_BYTES}-byte server limit"
+
+    # A plan that is not valid JSON would be rejected by the server after a pointless upload, and the
+    # resulting 4xx would read like an imPAC outage rather than a broken pipeline step. The usual
+    # cause is `terraform show -json` output polluted by the setup-terraform wrapper's stdout.
+    python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$PLAN_JSON" 2>/dev/null \
+        || die "plan file '$PLAN_JSON' is not valid JSON — if you use hashicorp/setup-terraform, set terraform_wrapper: false"
+
+    log "imPAC tfgate: evaluating '${PLAN_JSON}' (${PLAN_SIZE} bytes) on ${API_URL}"
+else
+    # The server's size cap applies to the whole upload, so it is checked on the envelope.
+    [ "$PLAN_SIZE" -le "$MAX_PLAN_BYTES" ] \
+        || die "the gate input built from '${IAC_FILE}' is ${PLAN_SIZE} bytes, over the ${MAX_PLAN_BYTES}-byte server limit"
+    log "imPAC tfgate: evaluating '${IAC_FILE}' as ${IAC_KIND} (${PLAN_SIZE}-byte gate input) on ${API_URL}"
+fi
 
 # ---------------------------------------------------------------------------------------------
 # 1. CREATE — register the evaluation, get a presigned PUT back
@@ -1003,7 +1249,7 @@ log "imPAC tfgate: evaluation ${EVAL_UID} created"
 # deliberately does NOT reuse http().
 # ---------------------------------------------------------------------------------------------
 
-UP_CODE=$(curl -sS -X PUT -T "$PLAN_JSON" \
+UP_CODE=$(curl -sS -X PUT -T "$UPLOAD_FILE" \
     -H 'Content-Type: application/json' \
     --connect-timeout 15 --max-time 600 \
     -o "$BODY_FILE" -w '%{http_code}' \
@@ -1098,6 +1344,9 @@ GATE_ANNOTATIONS="$ANNOTATIONS" \
 GATE_CONSOLE="$CONSOLE" \
 GATE_SUMMARY="$SUMMARY" \
 GATE_SOURCE_DIR="$SOURCE_DIR" \
+GATE_IAC_KIND="$IAC_KIND" \
+GATE_IAC_FILE="$IAC_FILE" \
+GATE_IAC_SNAPSHOT="$UPLOAD_FILE" \
 redact_env python3 -I "$RENDER_PY" 2>"$RENDER_ERR"
 PY_RC=$?
 # What render.py says on stderr quotes the response, so it goes to the log like any server text.
@@ -1158,10 +1407,20 @@ fi
 # exactly like a run with no findings. That has to be visible in the log. The line is held so it
 # shares a block with the verdict line below.
 if [ -n "$annotation_count" ] && [ "$annotation_count" != "0" ]; then
-    hold_data "imPAC tfgate: ${anchored_count}/${annotation_count} blocking finding(s) anchored to a source line from '${SOURCE_DIR}' (${sarif_enriched_count} SARIF result(s) located)"
-    if [ "$anchored_count" = "0" ]; then
-        annotate warning "No finding could be matched to a .tf file under ${SOURCE_DIR}, so none are anchored. Point source-dir at the terraform directory that produced this plan."
-    fi
+    case "$IAC_KIND" in
+        terraform)
+            hold_data "imPAC tfgate: ${anchored_count}/${annotation_count} blocking finding(s) anchored to a source line from '${SOURCE_DIR}' (${sarif_enriched_count} SARIF result(s) located)"
+            if [ "$anchored_count" = "0" ]; then
+                annotate warning "No finding could be matched to a .tf file under ${SOURCE_DIR}, so none are anchored. Point source-dir at the terraform directory that produced this plan."
+            fi ;;
+        cloudformation-template)
+            hold_data "imPAC tfgate: ${anchored_count}/${annotation_count} blocking finding(s) anchored to their logical ID's line in '${IAC_FILE}' (${sarif_enriched_count} SARIF result(s) located)"
+            if [ "$anchored_count" = "0" ]; then
+                annotate warning "No finding could be matched to exactly one logical ID under Resources in ${IAC_FILE}, so none are anchored."
+            fi ;;
+        *)
+            log_fixed "imPAC tfgate: ${annotation_count} blocking finding(s), not anchored to source lines: a ${IAC_KIND} input has no source file to point at" ;;
+    esac
 fi
 
 # Exit code 2 from the server renders no verdict, so the verdict output is empty, as fail_closed's

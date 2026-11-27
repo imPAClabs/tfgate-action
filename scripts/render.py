@@ -31,6 +31,13 @@ workspace for the matching `resource "TYPE" "NAME"` block. That join is the whol
 finding whose address does not resolve still annotates, just without a line anchor, because
 dropping it would hide a blocking finding from the reviewer who has to act on it.
 
+Other input kinds. A CloudFormation template (iac-kind cloudformation-template) is the source
+file itself, so a finding is anchored to the line that declares its logical ID under Resources,
+and only when exactly one line does (CloudFormationResolver); a finding on a child record (an
+inline security group rule, a detector) takes its parent resource's line. A change set and the
+Pulumi kinds have no source file to point at, so their findings are never anchored
+(NoSourceResolver).
+
 Python 3 standard library only: jq is not preinstalled on every runner image and installing a
 JSON parser inside a security gate is how the gate becomes the flaky step everyone disables.
 """
@@ -182,6 +189,198 @@ class Resolver:
                 result = (path, line, len(ordered) > 1)
         self.cache[key] = result
         return result
+
+
+class CloudFormationResolver:
+    """Resolves a CloudFormation finding to the line declaring its logical ID in the template.
+
+    The join key is the finding's resource.address, which for a CloudFormation record is the bare
+    logical ID. A child record that one resource yields several of (an inline security group rule,
+    the default egress rule, a GuardDuty detector record) is addressed <Parent>/<part>, for example
+    WebSG/SecurityGroupIngress/0 or Detector/detector. CloudFormation logical IDs are alphanumeric,
+    so the parent is exactly the text before the first "/" (never a prefix match: WebSG2/... is
+    not WebSG's), and the child is anchored where its parent is. That logical ID is matched WHOLE
+    against the keys of the top-level Resources mapping itself (its children, never anything nested
+    deeper), never parsed like a Terraform address and never combined with terraform_type (on a
+    CloudFormation finding that field names the rule's resource type, not the record's). A finding
+    is anchored only when exactly one child of Resources has that key. Zero or several, an address
+    that is not a plain logical ID, or a template whose Resources mapping cannot be located this
+    way: unanchored, because a wrong anchor puts the reviewer on the wrong resource.
+
+    A template that parses as JSON is scanned token by token, so the children of Resources are found
+    wherever the lines break (`"Resources": { "Bucket": {` on one line, minified, braces on their
+    own lines). Otherwise it is read as block YAML, line by line (YAML is not in the standard
+    library): the `Resources:` key must end its line, and its children are the lines indented like
+    the first content line under it, up to the next line indented no deeper than `Resources:`.
+    Lines end at CR, LF or CRLF only, as an annotation's line number counts them.
+    """
+
+    LOGICAL_ID = re.compile(r'^[A-Za-z0-9]+$')
+    KEY = re.compile(r'^([ \t]*)(?:"([^"]*)"\s*:|\'([^\']*)\'\s*:|([A-Za-z0-9]+)\s*:(?=\s|$))')
+    # After the YAML `Resources:` key, only whitespace or a comment may follow on its line: anything
+    # else is a flow mapping (`Resources: {A: ...}`) whose children this reader cannot place.
+    YAML_BLOCK_START = re.compile(r'^\s*(?:"Resources"|\'Resources\'|Resources)\s*:\s*(?:#.*)?$')
+
+    def __init__(self, path, text):
+        """path names the template in annotations; text is its contents as validated and uploaded
+        (snapshot_document), never a second read of the file. No text: nothing is anchored."""
+        self.path = ""
+        self.index = {}
+        if not path or text is None:
+            return
+        self.path = display_path(path)
+        self.index = self.build_index(text)
+
+    @classmethod
+    def build_index(cls, text):
+        """Map logical ID -> list of line numbers declaring it as a child of Resources."""
+        try:
+            parsed = json.loads(text)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            return cls.json_index(text)
+        # str.splitlines() would also split on form feed, NEL and U+2028/U+2029 inside a string.
+        return cls.yaml_index(re.split(r"\r\n|\r|\n", text))
+
+    @staticmethod
+    def json_index(text):
+        """Token scan of a document already known to be valid JSON."""
+        index = {}
+        stack = []          # one entry per open container: [kind, key that opened it, pending key]
+        tops = 0            # how many top-level Resources keys
+        last = None         # (string, line) of the last string token
+        line, i, n = 1, 0, len(text)
+        while i < n:
+            c = text[i]
+            if c == '"':
+                j = i + 1
+                while text[j] != '"':
+                    j += 2 if text[j] == "\\" else 1
+                last = (json.loads(text[i:j + 1]), line)   # JSON strings hold no raw line breaks
+                i = j + 1
+                continue
+            if c == "\n":
+                if i == 0 or text[i - 1] != "\r":
+                    line += 1
+            elif c == "\r":
+                line += 1
+            elif c in "{[":
+                opener = stack[-1][2] if stack and stack[-1][0] == "{" else None
+                stack.append([c, opener, None])
+            elif c in "}]":
+                stack.pop()
+            elif c == ":":
+                key, key_line = last
+                stack[-1][2] = key
+                if len(stack) == 1 and key == "Resources":
+                    tops += 1
+                elif len(stack) == 2 and stack[1][0] == "{" and stack[1][1] == "Resources":
+                    index.setdefault(key, []).append(key_line)
+            elif c == ",":
+                stack[-1][2] = None
+            i += 1
+        return index if tops == 1 else {}
+
+    @classmethod
+    def key_of(cls, line):
+        match = cls.KEY.match(line)
+        if not match:
+            return None, None
+        name = next(group for group in match.groups()[1:] if group is not None)
+        return match.group(1), name
+
+    @staticmethod
+    def is_content(line):
+        stripped = line.strip()
+        return bool(stripped) and not stripped.startswith("#")
+
+    @classmethod
+    def yaml_index(cls, lines):
+        # The Resources key: the least indented one, and it must be the only one at that depth.
+        candidates = []
+        for number, line in enumerate(lines, start=1):
+            indent, name = cls.key_of(line)
+            if name == "Resources":
+                candidates.append((len(indent), number))
+        if not candidates:
+            return {}
+        top = min(depth for depth, _ in candidates)
+        tops = [number for depth, number in candidates if depth == top]
+        if len(tops) != 1 or not cls.YAML_BLOCK_START.match(lines[tops[0] - 1]):
+            return {}
+        start = tops[0]
+
+        index = {}
+        level = None
+        for number in range(start + 1, len(lines) + 1):
+            line = lines[number - 1]
+            if not cls.is_content(line):
+                continue
+            depth = len(line) - len(line.lstrip(" \t"))
+            if depth <= top:
+                break  # the Resources block has ended
+            if level is None:
+                # The first content line under a block `Resources:` is its first child, whatever
+                # that child is (an `Fn::ForEach::Name:` loop counts), so it sets the level. A flow
+                # collection or a sequence there is not a mapping of resources: give up.
+                if line.lstrip().startswith(("{", "[", "-")):
+                    return {}
+                level = line[:depth]
+            indent, name = cls.key_of(line)
+            if name is not None and indent == level:
+                index.setdefault(name, []).append(number)
+        return index
+
+    def resolve(self, address, terraform_type=""):
+        """Same contract as Resolver.resolve: (path, line, ambiguous); path "" means unanchored."""
+        logical_id = (address or "").split("/", 1)[0]    # a child record's parent
+        if not self.path or not self.LOGICAL_ID.match(logical_id):
+            return ("", 0, False)
+        lines = self.index.get(logical_id) or []
+        if len(lines) != 1:
+            return ("", 0, False)
+        return (self.path, lines[0], False)
+
+
+class NoSourceResolver:
+    """A change set and the Pulumi kinds have no source file: nothing is ever anchored."""
+
+    def resolve(self, address, terraform_type=""):
+        return ("", 0, False)
+
+
+def display_path(path):
+    """The input path as an annotation wants it: relative to the workspace when it is inside it,
+    forward slashes always."""
+    if os.path.isabs(path):
+        try:
+            relative = os.path.relpath(path, os.getcwd())
+        except ValueError:
+            relative = path
+        if not relative.startswith(".."):
+            path = relative
+    return os.path.normpath(path).replace(os.sep, "/")
+
+
+def snapshot_document(path):
+    """The template as gate.sh validated and uploaded it: the document string of the gate input it
+    built. The template file itself is not read again, because it can have changed since the
+    upload. None when the gate input cannot be read."""
+    try:
+        with open(path, "rb") as fh:
+            document = json.loads(fh.read().decode("utf-8")).get("document")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return document if isinstance(document, str) else None
+
+
+def resolver_for(kind, source_dir, iac_file, snapshot):
+    if kind == "cloudformation-template":
+        return CloudFormationResolver(iac_file, snapshot_document(snapshot))
+    if kind and kind != "terraform":
+        return NoSourceResolver()
+    return Resolver(source_dir)
 
 
 # =================================================================================================
@@ -693,7 +892,8 @@ def main():
             pass
 
     source_dir = os.environ.get("GATE_SOURCE_DIR") or "."
-    resolver = Resolver(source_dir)
+    resolver = resolver_for(os.environ.get("GATE_IAC_KIND") or "terraform", source_dir,
+                            os.environ.get("GATE_IAC_FILE") or "", os.environ.get("GATE_IAC_SNAPSHOT") or "")
 
     blocking = blocking_findings(report)
     # annotation_for reports whether it anchored, rather than this counting "file=" in the

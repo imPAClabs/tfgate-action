@@ -53,6 +53,21 @@
     #   terraform show -json tfplan > plan.json
     # and pass it here as an artifact.
     IMPAC_PLAN_JSON: 'plan.json'
+    # What is being gated: terraform (the default) | cloudformation-template |
+    # cloudformation-change-set | pulumi-preview | pulumi-stack. Every kind but terraform reads
+    # IMPAC_IAC_FILE instead and needs a V2 deployment; IMPAC_PLAN_JSON is then ignored (the job
+    # log carries one notice saying so).
+    IMPAC_IAC_KIND: 'terraform'
+    IMPAC_IAC_FILE: ''
+    # cloudformation-template only, optional: the deploy-time parameter values file (the JSON list
+    # `aws cloudformation create-stack --parameters` reads). Never quoted in the client's own messages.
+    IMPAC_CFN_PARAMETERS: ''
+    # CloudFormation only. Required for a template (it does not say where it deploys); for a
+    # change set an optional cross-check against its stack ARN. A template uses partition `aws`
+    # when IMPAC_AWS_PARTITION is blank.
+    IMPAC_AWS_ACCOUNT: ''
+    IMPAC_AWS_REGION: ''
+    IMPAC_AWS_PARTITION: ''
     # Root of the terraform source, for resolving findings to file:line. Findings carry a resource
     # address but no source location — the server evaluates plan JSON and never sees your .tf
     # files — so the runner is the only participant that can establish one. Point this at the
@@ -118,7 +133,13 @@
       INPUT_API_URL="$IMPAC_API_URL" \
       INPUT_PIPELINE_KEY="$IMPAC_PIPELINE_KEY" \
       INPUT_TOKEN_URL="$IMPAC_TOKEN_URL" \
+      INPUT_IAC_KIND="$IMPAC_IAC_KIND" \
       INPUT_PLAN_JSON="$IMPAC_PLAN_JSON" \
+      INPUT_IAC_FILE="$IMPAC_IAC_FILE" \
+      INPUT_CFN_PARAMETERS="$IMPAC_CFN_PARAMETERS" \
+      INPUT_AWS_ACCOUNT="$IMPAC_AWS_ACCOUNT" \
+      INPUT_AWS_REGION="$IMPAC_AWS_REGION" \
+      INPUT_AWS_PARTITION="$IMPAC_AWS_PARTITION" \
       INPUT_SOURCE_DIR="$IMPAC_SOURCE_DIR" \
       INPUT_BLOCK_ON="$IMPAC_BLOCK_ON" \
       INPUT_FRAMEWORKS="$IMPAC_FRAMEWORKS" \

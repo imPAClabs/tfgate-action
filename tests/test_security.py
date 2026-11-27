@@ -22,21 +22,11 @@ import sys
 import tempfile
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPTS = os.path.join(os.path.dirname(HERE), "scripts")
-GATE = os.path.join(SCRIPTS, "gate.sh")
-
 sys.dont_write_bytecode = True
-sys.path.insert(0, HERE)
-sys.path.insert(0, SCRIPTS)
-import render  # noqa: E402
-import stub  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_gate import GATE, PASS_RECORD, SCRIPTS, V1_KEY, V2_KEY, GateCase, render, stub  # noqa: E402
 
-# Each meets the intake contract: a V2 client_id and secret of 16 or more of A-Z a-z 0-9 . _ ~ -.
-V2_CLIENT = "stub-client-0123456789"
-V2_SECRET = "stub-secret-0123456789"
-V2_KEY = V2_CLIENT + ":" + V2_SECRET
-V1_KEY = "stubv1token"
+V2_CLIENT, V2_SECRET = V2_KEY.split(":", 1)
 TOKEN = "stub-access-token"          # what the stub's token endpoint issues
 PLACEHOLDER = "[REDACTED]"
 PLAN = json.dumps({"format_version": "1.2", "resource_changes": []}, indent=1) + "\n"
@@ -46,8 +36,6 @@ KEY_REFUSED = ("pipeline-key was refused before use. A V2 key's client_id and se
                "be part of the text this action writes itself. Pass the key exactly as it was issued, with nothing around it")
 TOKEN_REFUSED = ("returned an access_token this action does not accept: it must be at least 16 characters from "
                  "A-Z a-z 0-9 . _ ~ - and must not be part of the text this action writes itself")
-# A record that says the gate passed, as a GitHub step output or a GitLab dotenv line.
-PASS_RECORD = re.compile(rb"^(verdict=PASS|exit-code=0|GATE_VERDICT=PASS|GATE_EXIT_CODE=0)$", re.M)
 
 
 def github_commands(text):
@@ -144,53 +132,17 @@ def bracketed_lines(text):
     return inside, outside
 
 
-class SecurityCase(unittest.TestCase):
-    """Runs gate.sh on a Terraform plan in a fresh workspace per test."""
+class SecurityCase(GateCase):
+    """test_gate's harness, gating a Terraform plan unless a test names another input."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="tfgate-sec-")
-        self.addCleanup(shutil.rmtree, self.dir, True)
-        self.outputs = os.path.join(self.dir, "github_output")
-        with open(os.path.join(self.dir, "plan.json"), "w") as fh:
-            fh.write(PLAN)
+        super().setUp()
+        self.write("plan.json", PLAN)
 
     def run_gate(self, server_url, key=V2_KEY, extra_env=None, **inputs):
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": self.dir,
-            "TMPDIR": self.dir,
-            "GITHUB_OUTPUT": self.outputs,
-            "GATE_SCRIPT_DIR": SCRIPTS,
-            "INPUT_API_URL": server_url,
-            "INPUT_PIPELINE_KEY": key,
-            "INPUT_PLAN_JSON": "plan.json",
-            "INPUT_TIMEOUT_MINUTES": "1",
-            "INPUT_POLL_INTERVAL_SECONDS": "1",
-        }
-        for name, value in inputs.items():
-            env["INPUT_" + name.upper()] = value
-        env.update(extra_env or {})
-        env = {name: value for name, value in env.items() if value is not None}   # None unsets
-        files = [os.path.join(self.dir, env.get("GITHUB_OUTPUT", os.devnull)),
-                 os.path.join(self.dir, env.get("INPUT_DOTENV_PATH", "gate.env"))]
-        before = [self.read(path) for path in files]
-        proc = subprocess.run(["bash", GATE], cwd=self.dir, env=env, capture_output=True, timeout=120)
-        proc.out = proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
-        if proc.returncode == 2:
-            # Every run that exits 2, whatever ended it: what the outputs file and the dotenv file
-            # held before is still there, and nothing added to it says the gate passed.
-            for path, held in zip(files, before):
-                now = self.read(path)
-                self.assertEqual(now[:len(held)], held, path)
-                self.assertIsNone(PASS_RECORD.search(now[len(held):]), (path, now))
-        return proc
-
-    def read(self, path):
-        try:
-            with open(path, "rb") as fh:
-                return fh.read()
-        except OSError:
-            return b""
+        if "iac_kind" not in inputs:
+            inputs.setdefault("plan_json", "plan.json")
+        return super().run_gate(server_url, key=key, extra_env=extra_env, **inputs)
 
     def proxied(self, server):
         """Route any request to a host other than the stub's through the stub, so a request the
@@ -204,7 +156,7 @@ class SecurityCase(unittest.TestCase):
     def assert_only_own_commands(self, proc):
         """Every command GitHub would run is one of the client's own annotations."""
         for command in self.commands(proc):
-            self.assertRegex(command, r"^::(error|warning|notice) title=imPAC tfgate::")
+            self.assertRegex(command, r"^::(error|warning|notice) title=imPAC tfgate(,file=[^:,\r\n]*,line=[0-9]+)?::")
 
     def assert_hidden(self, proc, values):
         """Not in stdout or stderr, and not in any file the run left in the workspace, at any level
@@ -293,14 +245,14 @@ class WorkflowCommands(SecurityCase):
             proc = self.run_gate(server.url)
         self.assertEqual(proc.returncode, 0, proc.out)
         stdout = proc.stdout.decode()
+        self.assertEqual(self.commands(proc),
+                         ["::notice title=imPAC tfgate::PASS — no blocking findings (evaluation " + stub.UID + ")."])
         # Printed verbatim, inside a block that is closed before the first annotation.
         self.assertIn(console, stdout)
         token = re.search(r"^::stop-commands::([0-9a-f]{32})$", stdout, re.M).group(1)
         lines = stdout.split("\n")
         self.assertLess(lines.index("::" + token + "::"), lines.index(next(l for l in lines if l.startswith("::notice"))))
         self.assertLess(lines.index("::stop-commands::" + token), lines.index("::error ::injected"))
-        self.assertEqual(self.commands(proc),
-                         ["::notice title=imPAC tfgate::PASS — no blocking findings (evaluation " + stub.UID + ")."])
 
     def test_server_uid_cannot_issue_a_command(self):
         uid = "ev" + INJECTED
@@ -338,7 +290,7 @@ class WorkflowCommands(SecurityCase):
     def test_fixed_lines_carry_no_outside_text(self):
         # A log_fixed or die_fixed line is printed with command processing on, so it may only
         # interpolate values the script has validated itself.
-        validated = {"1", "code", "PLAN_SIZE", "MAX_PLAN_BYTES", "STATUS"}
+        validated = {"1", "code", "PLAN_SIZE", "MAX_PLAN_BYTES", "STATUS", "IAC_KIND", "annotation_count"}
         with open(GATE) as fh:
             source = fh.read()
         calls = re.findall(r'(?:log_fixed|die_fixed) "(.*)"', source)
@@ -346,8 +298,13 @@ class WorkflowCommands(SecurityCase):
         for call in calls:
             self.assertNotIn("$(", call)
             self.assertLessEqual(set(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*|[0-9])", call)), validated, call)
-        # need's $1 is the command name, written by the script.
+        # need's $1 is the command name and refuse_for_kind's the input name, both written by the
+        # script; IAC_KIND is checked against the five kinds before any line uses it.
         self.assertEqual(re.findall(r"^need (.*)$", source, re.M), ["curl", "python3"])
+        self.assertLessEqual(set(re.findall(r"^\s*refuse_for_kind (\S+) ", source, re.M)),
+                             {"cfn-parameters", "aws-account", "aws-region", "aws-partition"})
+        self.assertLess(source.index('case "$IAC_KIND" in\n    terraform|cloudformation-template|'),
+                        source.index("${IAC_KIND}"))
 
     def test_one_escaping_rule(self):
         # gate.sh's annotation of an input value equals render.py's formatter applied to the same text.
@@ -383,6 +340,41 @@ class WorkflowCommands(SecurityCase):
             proc = self.run_gate(server.url, extra_env={"GITLAB_CI": "true", "INPUT_DOTENV_PATH": dotenv})
         self.assertEqual(proc.returncode, 1, proc.out)
         self.assertIn("imPAC tfgate [error]: R ::error ::injected [HIGH] -- on aws_s3_bucket.b -- observed acl = a b", proc.out)
+
+
+class IacInputs(SecurityCase):
+    """The non-Terraform kinds add callers of the same sinks: the rejected kind, the input file's
+    name and the template warning."""
+
+    TEMPLATE = "Resources:\n  Bucket:\n    Type: AWS::S3::Bucket\n"
+
+    def template_run(self, iac_file, address):
+        self.write(iac_file, self.TEMPLATE)
+        poll = stub.complete("BLOCKED", 1, [{"rule_id": "R", "severity": "HIGH", "blocking": True,
+                                             "resource": {"address": address}}])
+        with stub.Stub(poll=poll) as server:
+            return self.run_gate(server.url, iac_kind="cloudformation-template", iac_file=iac_file,
+                                 aws_account="111122223333", aws_region="us-east-1")
+
+    def test_rejected_kind_cannot_issue_a_command(self):
+        proc = self.run_gate("http://127.0.0.1:9", iac_kind="terraform" + INJECTED, iac_file="t.yaml")
+        self.assertEqual(proc.returncode, 2, proc.out)
+        self.assertEqual(len(self.commands(proc)), 1, self.commands(proc))
+        self.assertIn("got 'terraform%0A::error ::injected%0A##[error]legacy-injected%0A'", self.commands(proc)[0])
+        self.assert_only_own_commands(proc)
+
+    def test_input_file_names_cannot_issue_commands(self):
+        name = "t" + INJECTED + ".yaml"
+        for address, expected in (("Bucket", "::error title=imPAC tfgate,file="), ("Missing", "::warning title=imPAC tfgate::")):
+            with self.subTest(address=address):
+                proc = self.template_run(name, address)
+                self.assertEqual(proc.returncode, 1, proc.out)
+                self.assertTrue(any(c.startswith(expected) for c in self.commands(proc)), self.commands(proc))
+                self.assert_only_own_commands(proc)
+        proc = self.run_gate("http://127.0.0.1:9", iac_kind="pulumi-stack", iac_file="absent" + INJECTED)
+        self.assertEqual(proc.returncode, 2, proc.out)
+        self.assertIn("does not exist", self.commands(proc)[0])
+        self.assert_only_own_commands(proc)
 
 
 # =================================================================================================
@@ -628,7 +620,7 @@ class Redaction(SecurityCase):
                "GATE_REPORT_PATH": files["report.json"], "GATE_SARIF_PATH": files["report.sarif"],
                "GATE_CONSOLE": files["console"], "GATE_ANNOTATIONS": files["annotations"], "GATE_SUMMARY": files["summary"],
                "GATE_REDACT_KEY": V2_KEY, "GATE_REDACT_HEADER": header}
-        proc = subprocess.run([sys.executable, os.path.join(SCRIPTS, "render.py")], env=env, capture_output=True, timeout=60)
+        proc = subprocess.run([sys.executable, os.path.join(os.path.dirname(GATE), "render.py")], env=env, capture_output=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for name in ("report.json", "report.sarif", "console", "annotations"):
             with open(files[name]) as fh:
@@ -997,6 +989,33 @@ class WholeRecords(ShimCase):
                 self.assertEqual(proc.returncode, code, proc.out)
                 self.assert_hidden(proc, (V2_SECRET, TOKEN))
                 self.assert_whole_records(proc, log, {"outputs": self.outputs, "dotenv": os.path.join(self.dir, "gate.env")})
+
+
+    def test_iac_sinks(self):
+        # The sinks the other kinds add: the input file's name in the log and in an anchored
+        # annotation, the template warning, and the rejected kind.
+        name = "t " + V2_SECRET + ".yaml"
+        for address in ("Bucket", "Missing"):
+            with self.subTest(address=address):
+                self.setUp()
+                self.write(name, IacInputs.TEMPLATE)
+                env, log = self.python_shim()
+                poll = stub.complete("BLOCKED", 1, [{"rule_id": "R", "severity": "HIGH", "blocking": True,
+                                                     "resource": {"address": address}}])
+                with stub.Stub(poll=poll) as server:
+                    proc = self.run_gate(server.url, extra_env=env, iac_kind="cloudformation-template", iac_file=name,
+                                         aws_account="111122223333", aws_region="us-east-1")
+                self.assertEqual(proc.returncode, 1, proc.out)
+                self.assertIn("t [REDACTED].yaml", proc.out)
+                self.assert_hidden(proc, (V2_SECRET, TOKEN))
+                self.assert_whole_records(proc, log, {"outputs": self.outputs})
+        with self.subTest("rejected kind"):
+            self.setUp()
+            env, log = self.python_shim()
+            proc = self.run_gate("http://127.0.0.1:9", extra_env=env, iac_kind="never " + V2_SECRET, iac_file=name)
+            self.assertEqual(proc.returncode, 2, proc.out)
+            self.assertIn("got 'never [REDACTED]'", proc.out)
+            self.assert_whole_records(proc, log, {"outputs": self.outputs})
 
 
 class TextRebuiltOnTheWay(SecurityCase):
@@ -1613,6 +1632,7 @@ class Intake(ShimCase):
             ({"block_on": "never " + secret}, KEY_REFUSED),
             ({"plan_json": "plan-" + secret + ".json"}, KEY_REFUSED),
             ({"timeout_minutes": "x" + V2_CLIENT}, KEY_REFUSED),
+            ({"iac_kind": "nope " + secret}, KEY_REFUSED),
             ({"ci_provider": "jenkins " + secret}, "unknown ci-provider (expected github or gitlab)"),
         )
         for inputs, message in cases:
