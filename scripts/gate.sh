@@ -70,6 +70,54 @@ AUTH_HEADER_PREFIX="${GATE_AUTH_HEADER_PREFIX:-}"
 GITHUB_OUTPUT="${GITHUB_OUTPUT:-/dev/null}"
 
 # ---------------------------------------------------------------------------------------------
+# CREDENTIALS
+#
+# The credentials this script holds (the pipeline key as a whole, a V2 key's secret, the access
+# token) never reach what it writes. A V2 key's client_id on its own is not one of them: it is an
+# identifier, which the server shows in its own views, and it is written as it is. Two rules, one
+# implementation of each in render.py:
+#
+#   - THE INTAKE CONTRACT (render.py --check-credentials), checked before anything is written or
+#     sent, and on each access token before it is used. A V2 client_id and secret and an access
+#     token must be at least 16 characters, each one of A-Z a-z 0-9 . _ ~ -; a V1 key, less the line
+#     breaks at its end, must hold no whitespace or control character. None may occur in the text
+#     this action writes on its own (the text of gate.sh and render.py, the dotenv names built from
+#     it, the per-run token below). A key that fails is dropped before the first line is written and
+#     refused with a fixed message; so is a token, before it is used. The intake reads that source
+#     text and those generated names, not every record this script assembles from them: a key equal
+#     to an assembled record (an output's name joined to its value) passes the intake and is caught
+#     by the final pass, which withholds that output.
+#   - THE FINAL PASS (render.py --redact-text): every byte written to the job log or the step outputs
+#     goes through it as the whole record about to be written, newline and framing included. Only
+#     the ::stop-commands:: frames are written around it; they hold literals and the per-run token,
+#     which is drawn so that it holds no key. A log line the pass cannot check is replaced by a fixed
+#     line saying so. A step output it changes or cannot check is withheld, and the run's other
+#     outputs with it: the outputs file is left as it was, a fixed line names the output, and the
+#     step exits 2 (Step outputs, below).
+#
+# The responses are also redacted as they land (redact_body), so what is shown and sent back already
+# has [REDACTED] in place of a credential.
+# ---------------------------------------------------------------------------------------------
+# Every python3 call runs with -I: the working directory, the script's own directory, PYTHON*
+# variables and the user's site-packages never put a module in front of the standard library's.
+RENDER_PY="${GATE_SCRIPT_DIR:-$(dirname "$0")}/render.py"
+redact_env() {
+    GATE_REDACT_KEY="$PIPELINE_KEY" GATE_REDACT_HEADER="${AUTH_HEADER_FILE:-}" "$@"
+}
+final_pass() {
+    redact_env python3 -I "$RENDER_PY" --redact-text 2>/dev/null
+}
+check_credentials() {
+    # rc 0 accepted, 3 key refused, 4 access token refused, 5 V2 key with an empty part; else unchecked
+    GATE_CMD_TOKEN="$CMD_TOKEN" redact_env python3 -I "$RENDER_PY" --check-credentials 2>/dev/null
+}
+WITHHELD="a message was withheld: python3 could not run to check it for credentials"
+redacted() {
+    # $1 = the exact text to write, $2 = fixed text written instead when the final pass cannot run
+    printf '%s' "$1" | final_pass || printf '%s' "$2"
+}
+
+# ---------------------------------------------------------------------------------------------
 # CI PROVIDER
 #
 # One script, two providers. The submit/poll/verdict/fail-closed logic is identical everywhere and
@@ -83,6 +131,34 @@ GITHUB_OUTPUT="${GITHUB_OUTPUT:-/dev/null}"
 #
 # Autodetected, because both runners set an unambiguous marker of their own. The override exists
 # for a runner that sets neither (a container invoked by hand) or somehow sets both.
+#
+# WORKFLOW COMMANDS ARE CODE. GitHub reads a line of the job log (stdout or stderr, split at CR or
+# LF) as a command when it starts with "::" (or holds the older "##[" form), so any text this
+# script prints that it did not write itself (a server message, the console rendering, a path or
+# value from the inputs) could add an annotation or mask a value if printed raw. So:
+#   - an annotation's message is escaped by escape_data, the rule render.py applies to the
+#     annotations it writes (% -> %25, CR -> %0D, LF -> %0A), so it stays one command;
+#   - every other line that carries such text is printed on GitHub between ::stop-commands::<token>
+#     and ::<token>::, which turns command processing off for the lines between. The token is random
+#     per run, so text inside cannot close the block early. A line built only from literals and
+#     validated numbers is printed as it is (log_fixed, die_fixed).
+# GitLab interprets nothing in the log, so there text is printed as it is, except that an
+# annotation is kept to one line (single_line) so a message cannot fake a second one.
+escape_data() {
+    local s="$1"
+    s="${s//%/%25}"
+    s="${s//$'\r'/%0D}"
+    s="${s//$'\n'/%0A}"
+    printf '%s' "$s"
+}
+single_line() {
+    local s="$1"
+    s="${s//$'\r\n'/ }"
+    s="${s//$'\r'/ }"
+    s="${s//$'\n'/ }"
+    printf '%s' "$s"
+}
+
 CI_PROVIDER="${INPUT_CI_PROVIDER:-auto}"
 if [ "$CI_PROVIDER" = "auto" ]; then
     if [ -n "${GITLAB_CI:-}" ]; then
@@ -96,12 +172,65 @@ if [ "$CI_PROVIDER" = "auto" ]; then
         CI_PROVIDER="github"
     fi
 fi
+
+# A V1 key (no colon) saved with line breaks at its end, as a secret written with echo is, is sent
+# without them: sent as they were, they would end the request's headers early. They are dropped
+# here, before the intake contract below. A V2 key keeps them and is refused, as its token endpoint
+# would refuse the secret.
+case "$PIPELINE_KEY" in
+    *:*) ;;
+    *) while :; do
+           case "$PIPELINE_KEY" in
+               *$'\n'|*$'\r') PIPELINE_KEY="${PIPELINE_KEY%?}" ;;
+               *) break ;;
+           esac
+       done ;;
+esac
+
+# The stop-commands token (see WORKFLOW COMMANDS ARE CODE above): 128 random bits, GitHub only. Its
+# frames are written outside the final pass, so it is drawn again (up to 8 draws) while it holds a
+# part of the key; a key still inside it fails the intake contract below.
+token_holds_key() {
+    local part
+    for part in "${PIPELINE_KEY%%:*}" "${PIPELINE_KEY#*:}"; do
+        [ -n "$part" ] && case "$CMD_TOKEN" in *"$part"*) return 0 ;; esac
+    done
+    return 1
+}
+CMD_TOKEN=""
+if [ "$CI_PROVIDER" = "github" ]; then
+    for draw in 1 2 3 4 5 6 7 8; do
+        CMD_TOKEN=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+        case "$CMD_TOKEN" in
+            *[!0-9a-f]*|"") CMD_TOKEN="" ;;
+        esac
+        token_holds_key || break
+    done
+fi
+
+# The intake contract (CREDENTIALS, above), before the first line is written. A key that fails it is
+# dropped here, so nothing below holds it, and refused before any network call.
+CREDENTIAL_RC=0
+if [ -n "$PIPELINE_KEY" ]; then
+    check_credentials || CREDENTIAL_RC=$?
+    [ "$CREDENTIAL_RC" -eq 0 ] || PIPELINE_KEY=""
+fi
+
 case "$CI_PROVIDER" in
     github|gitlab) ;;
     *)
-        printf '::error title=imPAC tfgate::TOOL ERROR — unknown ci-provider %s (expected github or gitlab)\n' "$CI_PROVIDER"
+        # A key the intake refused is no longer held, so the value is not shown with it.
+        shown=" $(escape_data "$CI_PROVIDER")"
+        [ "$CREDENTIAL_RC" -eq 0 ] || shown=""
+        redacted "::error title=imPAC tfgate::TOOL ERROR — unknown ci-provider${shown} (expected github or gitlab)"$'\n' \
+            "::error title=imPAC tfgate::TOOL ERROR — ${WITHHELD}"$'\n'
         exit 2 ;;
 esac
+if [ "$CI_PROVIDER" = "github" ] && [ "${#CMD_TOKEN}" -ne 32 ]; then
+    redacted "::error title=imPAC tfgate::TOOL ERROR — could not read a random token from /dev/urandom"$'\n' \
+        "::error title=imPAC tfgate::TOOL ERROR — ${WITHHELD}"$'\n'
+    exit 2
+fi
 
 # GitLab has no $GITHUB_OUTPUT equivalent. Its idiom is a dotenv report artifact, which the job
 # declares as artifacts:reports:dotenv so later jobs can consume the values as variables.
@@ -176,7 +305,38 @@ MAX_PLAN_BYTES=67108864   # 64 MiB — the server's documented cap. Refuse local
 # Plumbing
 # ---------------------------------------------------------------------------------------------
 
-log()    { printf '%s\n' "$*" >&2; }
+# log is for a line that carries text this script did not write itself: an input path or value, a
+# server id or message, render.py's stderr. On GitHub it is printed with command processing off
+# (WORKFLOW COMMANDS ARE CODE, above), the block opened and closed in one write, its markers around
+# the checked lines (CREDENTIALS, above). log_fixed is for a line built only from literals and
+# validated numbers, printed as it is after the final pass; anything else belongs in log. hold_data
+# keeps an untrusted line back so it shares one block with the next one; every printer prints what
+# is held first, so the order of the log never changes. Nothing this script means as a command ever
+# goes to stderr.
+HELD_DATA=""
+hold_data() {
+    if [ -n "$HELD_DATA" ]; then HELD_DATA="${HELD_DATA}"$'\n'"$*"; else HELD_DATA="$*"; fi
+}
+flush_held() {
+    [ -z "$HELD_DATA" ] || log
+}
+log() {
+    local IFS=$'\n' clean
+    set -- ${HELD_DATA:+"$HELD_DATA"} "$@"
+    HELD_DATA=""
+    if [ "$CI_PROVIDER" = "github" ]; then
+        # The trailing "." keeps the checked text's own trailing newlines through $(...).
+        clean=$(printf '%s\n' "$*" | final_pass && printf '.') && clean="${clean%.}" \
+            || clean="imPAC tfgate: ${WITHHELD}"$'\n'
+        printf '::stop-commands::%s\n%s::%s::\n' "$CMD_TOKEN" "$clean" "$CMD_TOKEN" >&2
+    else
+        redacted "$*"$'\n' "imPAC tfgate: ${WITHHELD}"$'\n' >&2
+    fi
+}
+log_fixed() {
+    flush_held
+    redacted "$*"$'\n' "imPAC tfgate: ${WITHHELD}"$'\n' >&2
+}
 
 # Annotations. GitHub parses ::workflow commands out of the log and hoists them into the job
 # summary and the PR diff. GitLab parses nothing, so there the same text is written as a plain
@@ -186,11 +346,15 @@ log()    { printf '%s\n' "$*" >&2; }
 # rather than on the diff, need a fingerprint per finding, and pin us to their schema versioning.
 # The console output the server renders is the primary human surface on both providers anyway.
 annotate() {
-    # $1 = error|warning|notice, $2 = message
+    # $1 = error|warning|notice, $2 = message. The tag is a literal, so the line written in place of
+    # one the final pass cannot check holds only this script's own words (CREDENTIALS, above).
+    flush_held
     if [ "$CI_PROVIDER" = "gitlab" ]; then
-        printf 'imPAC tfgate [%s]: %s\n' "$1" "$2"
+        local tag
+        case "$1" in error) tag="[error]" ;; warning) tag="[warning]" ;; *) tag="[notice]" ;; esac
+        redacted "imPAC tfgate ${tag}: $(single_line "$2")"$'\n' "imPAC tfgate ${tag}: ${WITHHELD}"$'\n'
     else
-        printf '::%s title=imPAC tfgate::%s\n' "$1" "$2"
+        redacted "::$1 title=imPAC tfgate::$(escape_data "$2")"$'\n' "::$1 title=imPAC tfgate::${WITHHELD}"$'\n'
     fi
 }
 
@@ -200,35 +364,150 @@ notice() { annotate notice "$*"; }
 # are written to a dotenv file the job exposes via artifacts:reports:dotenv. Keys are upper-cased
 # and dashes become underscores there, because a dotenv key must be a valid shell identifier —
 # "exit-code" would be silently unusable as a variable.
+#
+# A run publishes one set of outputs, whole or not at all (CREDENTIALS, above). emit_output builds a
+# record and puts it through the final pass; write_outputs publishes the set only if the pass
+# returned every record unchanged, and only whole (publish_outputs). No name is written twice. What
+# a run that exits 2 writes is therefore one of three things, and never a PASS verdict or a 0 exit
+# code:
+#   - after a tool error that ends in fail_closed: one set of two, an empty verdict and exit-code 2,
+#     unless the third case applies to that set;
+#   - after a server exit_code 2: one set of six, with an empty verdict and exit-code 2, with the
+#     same exception;
+#   - nothing, in two cases. After a withheld record, or a set that could not be published, the
+#     outputs file is byte for byte what it was, a fixed line names each output not written, and
+#     fail_closed adds no set of its own. And the three errors that exit without fail_closed write
+#     no output: an unknown ci-provider, no random token, and no temporary directory.
+# Records that were in the file before the run stay in it in every case: nothing here removes one.
+#
+# publish_outputs replaces the outputs file and never appends to it, because an append that stops
+# part-way (a full disk, a file-size limit) leaves the first records of a set behind. The file's
+# contents and then the set go to a new file beside it, which mktemp makes under a name not in use
+# (it refuses a name that exists, a symlink included). The new file is compared byte for byte with
+# what was meant, and only then renamed over the outputs file. If any step fails, the new file is
+# removed, the outputs file is as it was, and nothing is appended in its place. The file keeps its
+# mode; a new one gets the mode an append would have created it with. Only a regular file this step
+# may write, or a name not in use, is replaced: a symlink (its target's contents would be copied
+# into a new file), a directory, a FIFO or a device is refused. The one exception is /dev/null, the
+# default outside Actions: it keeps nothing, so nothing is published to it and the run goes on.
+#
+# This script's own printf writes to a file in two places (stage_outputs here, the key in
+# ensure_token), each time from a subshell whose own output is that file. A write that fails can
+# leave its bytes in the output buffer of the shell that made it, and that shell writes them later
+# to wherever its output then points; in such a subshell that is still the file, never the job
+# log. The signal of a file-size limit ends the subshell too, and not this script.
+OUTPUT_WITHHELD=""
+OUTPUTS_WRITTEN=""
+OUTPUT_SET=""
+OUTPUT_NAMES=""
+OUTPUT_REFUSED=""
 emit_output() {
+    [ -z "$OUTPUTS_WRITTEN" ] || return 0
+    local record checked
     if [ "$CI_PROVIDER" = "gitlab" ]; then
-        local key
-        key=$(printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_')
-        printf 'GATE_%s=%s\n' "$key" "$2" >> "$GATE_DOTENV"
+        record="GATE_$(printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_')=$2"$'\n'
     else
-        printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+        case "$2" in
+            # A value with a line break (a report path can hold one) takes GitHub's multi-line
+            # form, so it cannot end its line early and start another output.
+            *$'\r'*|*$'\n'*) record="$1<<ghadelimiter_${CMD_TOKEN}"$'\n'"$2"$'\n'"ghadelimiter_${CMD_TOKEN}"$'\n' ;;
+            *) record="$1=$2"$'\n' ;;
+        esac
     fi
+    OUTPUT_NAMES="$OUTPUT_NAMES $1"
+    checked=$(printf '%s' "$record" | final_pass && printf '.')
+    if [ "$checked" = "${record}." ]; then
+        OUTPUT_SET="${OUTPUT_SET}${record}"
+    else
+        OUTPUT_REFUSED="$OUTPUT_REFUSED $1"
+    fi
+}
+write_outputs() {
+    [ -z "$OUTPUTS_WRITTEN" ] || return 0
+    OUTPUTS_WRITTEN=1
+    local file="$GITHUB_OUTPUT" name
+    [ "$CI_PROVIDER" != "gitlab" ] || file="$GATE_DOTENV"
+    # What the shell and the commands in publish_outputs say of a failure names the path: discarded.
+    if [ -z "$OUTPUT_REFUSED" ] && publish_outputs "$file" 2>/dev/null; then
+        return 0
+    fi
+    OUTPUT_WITHHELD=1
+    flush_held
+    # Each output the pass refused, or every one when the set could not be published. The name
+    # stands between spaces, so the line holds only this script's own words.
+    for name in ${OUTPUT_REFUSED:-$OUTPUT_NAMES}; do
+        redacted "imPAC tfgate: step output $name was withheld: it held a credential, could not be checked for one, or could not be written"$'\n' \
+            "imPAC tfgate: step output $name was withheld: it held a credential, could not be checked for one, or could not be written"$'\n' >&2
+    done
+}
+publish_outputs() {
+    # $1 = the outputs file. Returns 0 only when it holds what it held before, then OUTPUT_SET.
+    local file="$1" tmp
+    [ "$file" != "/dev/null" ] || return 0
+    # No operand below starts with a dash.
+    case "$file" in -*) file="./$file" ;; esac
+    [ ! -L "$file" ] || return 1
+    if [ -e "$file" ]; then
+        [ -f "$file" ] && [ -w "$file" ] || return 1
+    fi
+    tmp=$(mktemp "${file}.XXXXXXXX") || return 1
+    if stage_outputs "$file" "$tmp" && mv -f "$tmp" "$file"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+stage_outputs() {
+    # $1 = the outputs file, $2 = the new file. $2 gets $1's contents and mode, then OUTPUT_SET;
+    # returns 0 only when $2 then holds exactly those bytes. Where $1 does not exist, $2 gets the
+    # mode an append would have created $1 with, once it holds the set.
+    if [ -e "$1" ]; then
+        cp -p "$1" "$2" && ( printf '%s' "$OUTPUT_SET" ) >> "$2" \
+            && { cat < "$1" && printf '%s' "$OUTPUT_SET"; } | same_bytes "$2"
+    else
+        ( printf '%s' "$OUTPUT_SET" ) >> "$2" && printf '%s' "$OUTPUT_SET" | same_bytes "$2" \
+            && chmod "$(printf '%o' "$(( 0666 & ~$(umask) ))")" "$2"
+    fi
+}
+same_bytes() {
+    # True when the file $1 holds exactly the bytes on stdin. python3, as cmp is not on every image.
+    SB_FILE="$1" python3 -I -c '
+import os, sys
+with open(os.environ["SB_FILE"], "rb") as fh:
+    sys.exit(0 if fh.read() == sys.stdin.buffer.read() else 1)
+'
 }
 
 # Every abnormal termination goes through here. One place, one exit code, always a reason.
+# The log lines go first: GitHub reads stdout and stderr separately, and an annotation must not be
+# read while the log's stop-commands block is still open. die is for a message that carries an
+# input or server text; die_fixed for one built only from literals and validated numbers.
 die() {
-    annotate error "TOOL ERROR — $*"
     log "imPAC tfgate: TOOL ERROR — $*"
-    log "imPAC tfgate: this is NOT a policy verdict. The plan has not been judged; do not merge on the strength of this run."
+    fail_closed "$*"
+}
+die_fixed() {
+    log_fixed "imPAC tfgate: TOOL ERROR — $*"
+    fail_closed "$*"
+}
+fail_closed() {
+    log_fixed "imPAC tfgate: this is NOT a policy verdict. The plan has not been judged; do not merge on the strength of this run."
+    annotate error "TOOL ERROR — $1"
     emit_output "verdict" ""
     emit_output "exit-code" "2"
+    write_outputs
     exit 2
 }
 
 need() {
-    command -v "$1" >/dev/null 2>&1 || die "required command '$1' is not on PATH"
+    command -v "$1" >/dev/null 2>&1 || die_fixed "required command '$1' is not on PATH"
 }
 
 # Reads a dotted field out of a JSON file; empty string when absent, rc 3 when unparseable.
 # python3 stdlib only: jq is NOT preinstalled on every runner image, and adding an install step
 # to a gate is how a gate becomes flaky.
 json_get() {
-    JG_FILE="$1" JG_PATH="$2" python3 -c '
+    JG_FILE="$1" JG_PATH="$2" python3 -I -c '
 import json, os, sys
 try:
     with open(os.environ["JG_FILE"]) as fh:
@@ -249,7 +528,7 @@ elif isinstance(cur, (dict, list)):
     sys.stdout.write(json.dumps(cur))
 else:
     sys.stdout.write(str(cur))
-'
+' 2>/dev/null
 }
 
 # Best-effort extraction of the server's own error text, truncated so a stray HTML error page
@@ -265,7 +544,7 @@ else:
 # top-level "error", so the discriminator is whether the body also looks like an
 # evaluation row — a row has uid/status, an API error has only error + status object.
 has_error_body() {
-    HE_FILE="$BODY_FILE" python3 -c '
+    HE_FILE="$BODY_FILE" python3 -I -c '
 import json, os, sys
 try:
     with open(os.environ["HE_FILE"]) as fh:
@@ -287,7 +566,7 @@ sys.exit(0)
 
 server_error() {
     [ -s "$BODY_FILE" ] || { printf 'no response body.'; return 0; }
-    SE_FILE="$BODY_FILE" python3 -c '
+    SE_FILE="$BODY_FILE" python3 -I -c '
 import json, os
 raw = open(os.environ["SE_FILE"], "rb").read()[:4096].decode("utf-8", "replace")
 try:
@@ -323,10 +602,69 @@ http() {
     if [ -n "$data_file" ]; then
         args+=(-H 'Content-Type: application/json' --data-binary "@${data_file}")
     fi
+    # Every URL here is under api-url, which check_url has already passed.
+    args+=(--proto "$API_PROTO" --proto-redir "$API_PROTO" --globoff)
     local code
     code=$(curl "${args[@]}" "$url" 2>/dev/null || true)
+    redact_body "$BODY_FILE"
     unwrap_envelope
     printf '%s' "$code"
+}
+
+# A server can echo what it was sent, and its text goes on to every sink and to the next request's
+# URL (the uid), so each response is redacted the moment it lands, before anything reads it
+# (CREDENTIALS, above). A body that cannot be checked is emptied rather than passed on.
+redact_body() {
+    # $1 = the response file
+    [ -s "$1" ] || return 0
+    redact_env python3 -I "$RENDER_PY" --redact "$1" 2>/dev/null || { : > "$1"; } 2>/dev/null
+}
+
+# The URLs this script sends anything to (api-url, the token endpoint, the presigned upload URL) are
+# parsed here, by urllib.parse rather than by pattern, and must be https, except plain http to a
+# loopback host (localhost, 127.0.0.1, [::1]) judged from the parsed host name. A URL with a user
+# name or password is refused outright (http://localhost:80@elsewhere/ is a request to elsewhere),
+# as is one with whitespace, a control character, a backslash or a non-ASCII character, where
+# parsers disagree. Prints the curl --proto value for the URL; on refusal prints the reason and
+# returns 3. The reason quotes the URL only when $3 is "show" (a presigned URL carries its
+# signature) and the URL parsed with no user name or password.
+check_url() {
+    # $1 = what the URL is, for the message; $2 = the URL; $3 = show|hide
+    CU_NAME="$1" CU_URL="$2" CU_SHOW="${3:-show}" python3 -I -c '
+import os, sys
+from urllib.parse import urlsplit
+
+name, url = os.environ["CU_NAME"], os.environ["CU_URL"]
+shown = " got \x27{0}\x27".format(url) if os.environ["CU_SHOW"] == "show" else ""
+
+def refuse(reason, show=True):
+    sys.stdout.write(name + " " + reason + ("," + shown if show and shown else ""))
+    sys.exit(3)
+
+if any(ord(c) <= 0x20 or ord(c) >= 0x7f or c == "\\" for c in url):
+    refuse("must not contain whitespace, control characters, backslashes or non-ASCII characters", show=False)
+# A URL that does not parse, carries a user name or password, or has no host part where one was
+# expected (https:user:pw@host) is never echoed: any of them can hold a password. The userinfo
+# check runs before the port is read, which is where a malformed authority fails.
+try:
+    parts = urlsplit(url)
+except ValueError:
+    refuse("is not a valid URL", show=False)
+if "@" in parts.netloc:
+    refuse("must not carry a user name or password", show=False)
+try:
+    parts.port
+except ValueError:
+    refuse("is not a valid URL", show=False)
+shown = shown if parts.netloc else ""
+host = parts.hostname or ""
+if parts.scheme == "https" and host:
+    sys.stdout.write("=https")
+elif parts.scheme == "http" and host in ("localhost", "127.0.0.1", "::1"):
+    sys.stdout.write("=http,https")
+else:
+    refuse("must be https:// (plain http is only allowed to localhost, 127.0.0.1 or [::1])")
+' 2>/dev/null
 }
 
 # The API wraps every successful result in an envelope: the payload arrives as
@@ -340,7 +678,7 @@ http() {
 # body (a presigned-S3 error, say) is left untouched.
 unwrap_envelope() {
     [ -s "$BODY_FILE" ] || return 0
-    UE_FILE="$BODY_FILE" python3 -c '
+    UE_FILE="$BODY_FILE" python3 -I -c '
 import json, os, sys
 path = os.environ["UE_FILE"]
 try:
@@ -397,9 +735,18 @@ check_status() {
 need curl
 need python3
 
-[ -n "$API_URL" ]      || die "api-url is empty"
-[ -n "$PIPELINE_KEY" ] || die "pipeline-key is empty — pass it from a secret, never a literal"
-[ -n "$PLAN_JSON" ]    || die "plan-json is empty"
+[ -n "$API_URL" ]      || die_fixed "api-url is empty"
+[ -n "$PIPELINE_KEY" ] || [ "$CREDENTIAL_RC" -ne 0 ] \
+    || die_fixed "pipeline-key is empty — pass it from a secret, never a literal"
+# The key the intake contract dropped (CREDENTIALS, above) is no longer held, so it is refused
+# before any line that shows an input value, and before any network call.
+case "$CREDENTIAL_RC" in
+    0) ;;
+    3) die_fixed "pipeline-key was refused before use. A V2 key's client_id and secret must each be at least 16 characters from A-Z a-z 0-9 . _ ~ -; a V1 key must not hold a space, line break or control character; and no key may be part of the text this action writes itself. Pass the key exactly as it was issued, with nothing around it" ;;
+    5) die_fixed "pipeline-key looks like a V2 key but is not '<client_id>:<secret>'" ;;
+    *) die_fixed "pipeline-key could not be checked before use: python3 could not run scripts/render.py" ;;
+esac
+[ -n "$PLAN_JSON" ]    || die_fixed "plan-json is empty"
 [ -f "$PLAN_JSON" ]    || die "plan file '$PLAN_JSON' does not exist — did 'terraform show -json' run?"
 [ -s "$PLAN_JSON" ]    || die "plan file '$PLAN_JSON' is empty"
 
@@ -413,11 +760,14 @@ if [ -n "$FRAMEWORK_BLOCK_ON" ]; then
         *) die "framework-block-on must be one of critical|high|medium|low, got '$FRAMEWORK_BLOCK_ON'" ;;
     esac
 fi
-case "$TIMEOUT_MINUTES" in ''|*[!0-9.]*) die "timeout-minutes must be a number, got '$TIMEOUT_MINUTES'" ;; esac
-case "$POLL_INTERVAL_SECONDS" in ''|*[!0-9.]*) die "poll-interval-seconds must be a number, got '$POLL_INTERVAL_SECONDS'" ;; esac
+# Digits with at most one dot: what float() reads, so "1.2.3" is refused here, before any request.
+case "$TIMEOUT_MINUTES" in ''|.|*[!0-9.]*|*.*.*) die "timeout-minutes must be a number, got '$TIMEOUT_MINUTES'" ;; esac
+case "$POLL_INTERVAL_SECONDS" in ''|.|*[!0-9.]*|*.*.*) die "poll-interval-seconds must be a number, got '$POLL_INTERVAL_SECONDS'" ;; esac
 
 # Strip a trailing slash so the URLs below concatenate cleanly whichever way api-url was written.
 API_URL="${API_URL%/}"
+# The pipeline key (V1) or the access token (V2) and the plan go to this host.
+API_PROTO=$(check_url api-url "$API_URL" show) || die "${API_PROTO:-api-url could not be checked}"
 case "$PIPELINE_KEY" in
     *:*) AUTH_MODE=v2; GATE_PATH="/api/v4/gate/evaluations" ;;
     *)   AUTH_MODE=v1; GATE_PATH="/it/v3/gate/evaluations" ;;
@@ -425,20 +775,14 @@ esac
 GATE_BASE="${API_URL}${GATE_PATH}"
 
 if [ "$AUTH_MODE" = v2 ]; then
-    [ -n "${PIPELINE_KEY%%:*}" ] && [ -n "${PIPELINE_KEY#*:}" ] \
-        || die "pipeline-key looks like a V2 key but is not '<client_id>:<secret>'"
     TOKEN_URL="${TOKEN_URL:-${API_URL}/realms/impac/protocol/openid-connect/token}"
     # The pipeline secret is posted to this URL, so it must be TLS — except to a local stack.
-    case "$TOKEN_URL" in
-        https://*) ;;
-        http://localhost[:/]*|http://127.0.0.1[:/]*|http://\[::1\][:/]*) ;;
-        *) die "token-url must be https:// (plain http is only allowed to localhost), got '$TOKEN_URL'" ;;
-    esac
+    TOKEN_PROTO=$(check_url token-url "$TOKEN_URL" show) || die "${TOKEN_PROTO:-token-url could not be checked}"
 fi
 
-WORK_DIR=$(mktemp -d) || { annotate error "TOOL ERROR — could not create a temporary directory"; exit 2; }
+WORK_DIR=$(mktemp -d 2>/dev/null) || { annotate error "TOOL ERROR — could not create a temporary directory"; exit 2; }
 # Also removes the request bodies, which is where the presigned URL lives.
-trap 'rm -rf "$WORK_DIR"' EXIT
+trap 'flush_held; rm -rf "$WORK_DIR"' EXIT
 BODY_FILE="${WORK_DIR}/body.json"
 AUTH_HEADER_FILE="${WORK_DIR}/auth.header"
 TOKEN_EXPIRES_AT=0
@@ -454,52 +798,92 @@ ensure_token() {
 
     local id_file="${WORK_DIR}/client_id" secret_file="${WORK_DIR}/client_secret"
     local token_body="${WORK_DIR}/token.json" code
+    # Each part is written by a subshell whose own output is its file (Step outputs, above), so a
+    # write that fails cannot leave the key to be written to the log.
     ( umask 077
-      printf '%s' "${PIPELINE_KEY%%:*}" > "$id_file"
-      printf '%s' "${PIPELINE_KEY#*:}" > "$secret_file" ) \
-        || die "could not stage the pipeline key for the token request"
+      ( printf '%s' "${PIPELINE_KEY%%:*}" ) > "$id_file" \
+          && ( printf '%s' "${PIPELINE_KEY#*:}" ) > "$secret_file" ) 2>/dev/null \
+        || die_fixed "could not stage the pipeline key for the token request"
     code=$(curl -sS -X POST -o "$token_body" -w '%{http_code}' \
         --connect-timeout 15 --max-time 60 \
         -H 'Accept: application/json' \
         --data-urlencode 'grant_type=client_credentials' \
         --data-urlencode "client_id@${id_file}" \
         --data-urlencode "client_secret@${secret_file}" \
+        --proto "$TOKEN_PROTO" --proto-redir "$TOKEN_PROTO" --globoff \
         "$TOKEN_URL" 2>/dev/null || true)
     rm -f "$id_file" "$secret_file"
     case "$code" in
         200) ;;
         000|"") rm -f "$token_body"; die "could not reach the token endpoint ${TOKEN_URL} (connection failed, DNS, or TLS)" ;;
-        400|401) rm -f "$token_body"; die "the token endpoint rejected the pipeline key (HTTP $code) — it is wrong or has been revoked" ;;
+        400|401) rm -f "$token_body"; die_fixed "the token endpoint rejected the pipeline key (HTTP $code) — it is wrong or has been revoked" ;;
         *) rm -f "$token_body"; die "the token endpoint ${TOKEN_URL} returned HTTP $code" ;;
     esac
 
-    local lifetime
-    lifetime=$( umask 077; TOKEN_BODY="$token_body" HEADER_OUT="$AUTH_HEADER_FILE" python3 -c '
+    # Nothing from the token response is ever printed (it holds the token): a failure is reported
+    # by exit status only, and stderr is discarded. The token must be one printable ASCII word to be
+    # written into the request header, and then meet the intake contract (CREDENTIALS, above), or
+    # the header is removed unused. expires_in is read with int() (absent or 0 meaning 300)
+    # and then only bounded for the refresh schedule below, never refused for its size: past 10^9
+    # seconds (about 31 years, longer than any run) it is scheduled as 10^9, and below 0 as 0 (a new
+    # token before every call), so the shell arithmetic stays in range.
+    local lifetime token_rc=0
+    lifetime=$( umask 077; TOKEN_BODY="$token_body" HEADER_OUT="$AUTH_HEADER_FILE" python3 -I -c '
 import json, os, sys
-doc = json.load(open(os.environ["TOKEN_BODY"]))
-tok = doc.get("access_token") or ""
+try:
+    with open(os.environ["TOKEN_BODY"], "rb") as fh:
+        doc = json.loads(fh.read().decode("utf-8"))
+except Exception:
+    sys.exit(4)
+if not isinstance(doc, dict):
+    sys.exit(4)
+tok = doc.get("access_token")
 if not tok:
-    sys.exit(1)
+    sys.exit(3)
+if not isinstance(tok, str) or any(ord(c) <= 0x20 or ord(c) >= 0x7f for c in tok):
+    sys.exit(5)
+try:
+    lifetime = int(doc.get("expires_in") or 300)
+except Exception:
+    sys.exit(6)
+lifetime = max(0, min(lifetime, 10 ** 9))
 with open(os.environ["HEADER_OUT"], "w") as fh:
     fh.write("Authorization: Bearer " + tok + "\n")
-sys.stdout.write(str(int(doc.get("expires_in") or 300)))
-' ) || { rm -f "$token_body"; die "the token endpoint returned no access_token"; }
+sys.stdout.write(str(lifetime))
+' 2>/dev/null ) || token_rc=$?
     rm -f "$token_body"
+    if [ "$token_rc" -eq 0 ]; then
+        local check_rc=0
+        check_credentials || check_rc=$?
+        case "$check_rc" in
+            0) ;;
+            4) token_rc=5; rm -f "$AUTH_HEADER_FILE" ;;
+            *) token_rc=7; rm -f "$AUTH_HEADER_FILE" ;;
+        esac
+    fi
+    case "$token_rc" in
+        0) ;;
+        3) die_fixed "the token endpoint returned no access_token" ;;
+        4) die_fixed "the token endpoint returned a response that is not a JSON object" ;;
+        5) die_fixed "the token endpoint returned an access_token this action does not accept: it must be at least 16 characters from A-Z a-z 0-9 . _ ~ - and must not be part of the text this action writes itself" ;;
+        6) die_fixed "the token endpoint returned an expires_in that is not a number of seconds (a JSON number or a string of digits)" ;;
+        *) die_fixed "the token endpoint's response could not be processed" ;;
+    esac
     # Refresh a minute early (never sooner than 30s from now) so a request can't race expiry.
     local margin=60
     [ "$lifetime" -gt 90 ] || margin=$(( lifetime / 2 ))
     TOKEN_EXPIRES_AT=$(( now + lifetime - margin ))
 }
 
-PLAN_SIZE=$(python3 -c 'import os,sys; sys.stdout.write(str(os.path.getsize(sys.argv[1])))' "$PLAN_JSON") \
+PLAN_SIZE=$(python3 -I -c 'import os,sys; sys.stdout.write(str(os.path.getsize(sys.argv[1])))' "$PLAN_JSON" 2>/dev/null) \
     || die "could not size the plan file '$PLAN_JSON'"
 [ "$PLAN_SIZE" -le "$MAX_PLAN_BYTES" ] \
-    || die "plan file is ${PLAN_SIZE} bytes, over the ${MAX_PLAN_BYTES}-byte server limit"
+    || die_fixed "plan file is ${PLAN_SIZE} bytes, over the ${MAX_PLAN_BYTES}-byte server limit"
 
 # A plan that is not valid JSON would be rejected by the server after a pointless upload, and the
 # resulting 4xx would read like an imPAC outage rather than a broken pipeline step. The usual
 # cause is `terraform show -json` output polluted by the setup-terraform wrapper's stdout.
-python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$PLAN_JSON" 2>/dev/null \
+python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$PLAN_JSON" 2>/dev/null \
     || die "plan file '$PLAN_JSON' is not valid JSON — if you use hashicorp/setup-terraform, set terraform_wrapper: false"
 
 log "imPAC tfgate: evaluating '${PLAN_JSON}' (${PLAN_SIZE} bytes) on ${API_URL}"
@@ -528,7 +912,7 @@ GATE_JOB="$(gate_prov job)" \
 GATE_PR="$(gate_prov pr)" \
 GATE_PROJECT_URL="$(gate_prov project_url)" \
 GATE_OUT="$CREATE_REQ" \
-python3 -c '
+python3 -I -c '
 import json, os
 
 body = {
@@ -594,7 +978,7 @@ if source:
 
 with open(os.environ["GATE_OUT"], "w") as fh:
     json.dump(body, fh)
-' || die "could not build the create request body"
+' 2>/dev/null || die_fixed "could not build the create request body"
 
 ensure_token
 CODE=$(http POST "$GATE_BASE" "$CREATE_REQ")
@@ -604,6 +988,10 @@ EVAL_UID=$(json_get "$BODY_FILE" "uid") || die "create returned a body that is n
 UPLOAD_URL=$(json_get "$BODY_FILE" "upload_url")
 [ -n "$EVAL_UID" ]   || die "create succeeded but returned no uid. $(server_error)"
 [ -n "$UPLOAD_URL" ] || die "create succeeded but returned no upload_url. $(server_error)"
+# The server names this URL, so it is held to the same rule as api-url before the plan goes to it.
+# The URL is never printed: its query string is the upload's credential.
+UPLOAD_PROTO=$(check_url "the upload_url returned by create" "$UPLOAD_URL" hide) \
+    || die "${UPLOAD_PROTO:-the upload_url returned by create could not be checked}; the plan was not uploaded"
 
 log "imPAC tfgate: evaluation ${EVAL_UID} created"
 
@@ -619,15 +1007,18 @@ UP_CODE=$(curl -sS -X PUT -T "$PLAN_JSON" \
     -H 'Content-Type: application/json' \
     --connect-timeout 15 --max-time 600 \
     -o "$BODY_FILE" -w '%{http_code}' \
+    --proto "$UPLOAD_PROTO" --proto-redir "$UPLOAD_PROTO" --globoff \
     "$UPLOAD_URL" 2>/dev/null || true)
+# Not through http(), so redacted here: an upload error body is server text like any other.
+redact_body "$BODY_FILE"
 case "$UP_CODE" in
     2??) ;;
-    000|"") die "the plan upload could not reach the presigned URL (connection failed, DNS, or TLS)" ;;
+    000|"") die_fixed "the plan upload could not reach the presigned URL (connection failed, DNS, or TLS)" ;;
     403)    die "the plan upload was refused with HTTP 403 — the presigned URL expired (300s TTL) or the content type did not match. $(server_error)" ;;
     *)      die "the plan upload returned HTTP ${UP_CODE}. $(server_error)" ;;
 esac
 
-log "imPAC tfgate: plan uploaded"
+log_fixed "imPAC tfgate: plan uploaded"
 
 # ---------------------------------------------------------------------------------------------
 # 3. START
@@ -637,7 +1028,7 @@ ensure_token
 CODE=$(http POST "${GATE_BASE}/${EVAL_UID}/start")
 check_status "$CODE" "start (POST ${GATE_PATH}/${EVAL_UID}/start)"
 
-log "imPAC tfgate: evaluation dispatched, waiting for the verdict"
+log_fixed "imPAC tfgate: evaluation dispatched, waiting for the verdict"
 
 # ---------------------------------------------------------------------------------------------
 # 4. POLL
@@ -646,21 +1037,26 @@ log "imPAC tfgate: evaluation dispatched, waiting for the verdict"
 # no verdict, and "we ran out of patience" must never read as "nothing blocked".
 # ---------------------------------------------------------------------------------------------
 
-DEADLINE=$(python3 -c 'import sys,time; sys.stdout.write(str(int(time.time() + float(sys.argv[1]) * 60)))' "$TIMEOUT_MINUTES")
-POLL_SLEEP=$(python3 -c 'import sys; sys.stdout.write(str(max(1.0, float(sys.argv[1]))))' "$POLL_INTERVAL_SECONDS")
+# float() reads every value the checks above pass, but over about 300 digits it is infinite and
+# int() refuses it.
+DEADLINE=$(python3 -I -c 'import sys,time; sys.stdout.write(str(int(time.time() + float(sys.argv[1]) * 60)))' "$TIMEOUT_MINUTES" 2>/dev/null) \
+    || die "timeout-minutes must be a number, got '$TIMEOUT_MINUTES'"
+POLL_SLEEP=$(python3 -I -c 'import sys; sys.stdout.write(str(max(1.0, float(sys.argv[1]))))' "$POLL_INTERVAL_SECONDS" 2>/dev/null) \
+    || die "poll-interval-seconds must be a number, got '$POLL_INTERVAL_SECONDS'"
 STATUS_FILE="${WORK_DIR}/status.json"
 STATUS=""
 
 while :; do
-    NOW=$(python3 -c 'import sys,time; sys.stdout.write(str(int(time.time())))')
-    if [ "$NOW" -ge "$DEADLINE" ]; then
+    NOW=$(python3 -I -c 'import sys,time; sys.stdout.write(str(int(time.time())))' 2>/dev/null)
+    # A deadline past the shell's integers makes the test print it, so its stderr is discarded.
+    if [ "$NOW" -ge "$DEADLINE" ] 2>/dev/null; then
         die "timed out after ${TIMEOUT_MINUTES} minute(s) waiting for evaluation ${EVAL_UID} (last status: ${STATUS:-unknown}). No verdict was rendered."
     fi
 
     ensure_token
     CODE=$(http GET "${GATE_BASE}/${EVAL_UID}")
     check_status "$CODE" "poll (GET ${GATE_PATH}/${EVAL_UID})"
-    cp "$BODY_FILE" "$STATUS_FILE" || die "could not stage the poll response"
+    cp "$BODY_FILE" "$STATUS_FILE" 2>/dev/null || die_fixed "could not stage the poll response"
 
     STATUS=$(json_get "$STATUS_FILE" "status") \
         || die "poll returned a body that is not JSON. $(server_error)"
@@ -671,14 +1067,14 @@ while :; do
             SERVER_ERR=$(json_get "$STATUS_FILE" "error")
             die "the server reported evaluation ${EVAL_UID} FAILED: ${SERVER_ERR:-no reason given}" ;;
         REQUESTED|RUNNING)
-            log "imPAC tfgate: ${STATUS}…" ;;
+            log_fixed "imPAC tfgate: ${STATUS}…" ;;
         "")
             die "poll response carried no status field. $(server_error)" ;;
         *)
             die "poll returned an unrecognised status '${STATUS}' — this client does not know how to interpret it" ;;
     esac
 
-    sleep "$POLL_SLEEP"
+    sleep "$POLL_SLEEP" 2>/dev/null
 done
 
 # ---------------------------------------------------------------------------------------------
@@ -692,6 +1088,7 @@ done
 ANNOTATIONS="${WORK_DIR}/annotations.txt"
 CONSOLE="${WORK_DIR}/console.txt"
 SUMMARY="${WORK_DIR}/summary.txt"
+RENDER_ERR="${WORK_DIR}/render.err"
 
 GATE_CI="$CI_PROVIDER" \
 GATE_STATUS_FILE="$STATUS_FILE" \
@@ -701,10 +1098,15 @@ GATE_ANNOTATIONS="$ANNOTATIONS" \
 GATE_CONSOLE="$CONSOLE" \
 GATE_SUMMARY="$SUMMARY" \
 GATE_SOURCE_DIR="$SOURCE_DIR" \
-python3 "${GATE_SCRIPT_DIR:-$(dirname "$0")}/render.py"
+redact_env python3 -I "$RENDER_PY" 2>"$RENDER_ERR"
 PY_RC=$?
+# What render.py says on stderr quotes the response, so it goes to the log like any server text.
+# Held, so it shares a block with the TOOL ERROR line that usually follows it.
+if [ -s "$RENDER_ERR" ]; then
+    hold_data "$(cat "$RENDER_ERR" 2>/dev/null)"
+fi
 if [ "$PY_RC" -eq 9 ]; then
-    die "the server returned COMPLETE but the response did not satisfy the response contract (see the MALFORMED line above)"
+    die_fixed "the server returned COMPLETE but the response did not satisfy the response contract (see the MALFORMED line above)"
 elif [ "$PY_RC" -ne 0 ]; then
     die "could not parse the COMPLETE response from evaluation ${EVAL_UID} (malformed JSON or unwritable workspace)"
 fi
@@ -720,18 +1122,27 @@ annotation_count=""
 anchored_count=""
 sarif_enriched_count=""
 # shellcheck disable=SC1090  # a generated file; its contents are asserted below, not by shellcheck
-. "$SUMMARY" || die "could not read the parsed verdict summary"
+. "$SUMMARY" 2>/dev/null || die_fixed "could not read the parsed verdict summary"
 
 # Belt and braces: if the summary was truncated (disk full mid-write), the values above are still
 # empty and this must fail closed rather than emit an empty verdict with a zero exit.
 [ -n "$verdict" ] && [ -n "$exit_code" ] \
-    || die "the parsed verdict summary was incomplete — refusing to report a verdict this client cannot read"
+    || die_fixed "the parsed verdict summary was incomplete — refusing to report a verdict this client cannot read"
 
 # THE SERVER'S CONSOLE, VERBATIM, on stdout. It is the primary human surface and it is rendered
 # server-side so a cloud verdict reads identically to a local `tfgate` run — output parity is the
-# point, so this client never composes its own summary of the findings.
+# point, so this client never composes its own summary of the findings. Verbatim except that the
+# credentials are redacted (CREDENTIALS, above), and on GitHub it is printed with command
+# processing off, closed before the first annotation below.
+flush_held
 if [ -s "$CONSOLE" ]; then
-    cat "$CONSOLE"
+    if [ "$CI_PROVIDER" = "github" ]; then
+        printf '::stop-commands::%s\n' "$CMD_TOKEN"
+        { final_pass < "$CONSOLE"; } 2>/dev/null || printf '%s\n' "imPAC tfgate: ${WITHHELD}"
+        printf '::%s::\n' "$CMD_TOKEN"
+    else
+        { final_pass < "$CONSOLE"; } 2>/dev/null || printf '%s\n' "imPAC tfgate: ${WITHHELD}"
+    fi
 else
     log "imPAC tfgate: the server returned no console output for ${EVAL_UID}"
 fi
@@ -739,34 +1150,41 @@ fi
 # Annotations after the console: GitHub hoists them into the job summary and the PR diff
 # regardless of position, and keeping them last leaves the human-readable block uninterrupted.
 if [ -s "$ANNOTATIONS" ]; then
-    cat "$ANNOTATIONS"
+    { final_pass < "$ANNOTATIONS"; } 2>/dev/null || annotate error "$WITHHELD"
 fi
 
 # Say plainly how many findings got a source anchor. An annotation with no file:line does not
 # appear on the PR diff, so a run where nothing resolved looks — to a reviewer skimming the diff —
-# exactly like a run with no findings. That has to be visible in the log.
+# exactly like a run with no findings. That has to be visible in the log. The line is held so it
+# shares a block with the verdict line below.
 if [ -n "$annotation_count" ] && [ "$annotation_count" != "0" ]; then
-    log "imPAC tfgate: ${anchored_count}/${annotation_count} blocking finding(s) anchored to a source line from '${SOURCE_DIR}' (${sarif_enriched_count} SARIF result(s) located)"
+    hold_data "imPAC tfgate: ${anchored_count}/${annotation_count} blocking finding(s) anchored to a source line from '${SOURCE_DIR}' (${sarif_enriched_count} SARIF result(s) located)"
     if [ "$anchored_count" = "0" ]; then
         annotate warning "No finding could be matched to a .tf file under ${SOURCE_DIR}, so none are anchored. Point source-dir at the terraform directory that produced this plan."
     fi
 fi
 
+# Exit code 2 from the server renders no verdict, so the verdict output is empty, as fail_closed's
+# is: this set is the run's only one (Step outputs, above).
+case "$exit_code" in 0|1) ;; *) verdict="" ;; esac
 emit_output "verdict" "$verdict"
 emit_output "exit-code" "$exit_code"
 emit_output "report-path" "$report_path"
 emit_output "sarif-path" "$sarif_path"
 emit_output "blocked-count" "$blocked_count"
 emit_output "uid" "$EVAL_UID"
+write_outputs
+# A withheld step output fails the step, whatever the verdict (CREDENTIALS, above).
+[ -z "$OUTPUT_WITHHELD" ] || die_fixed "a step output was withheld (named above), so this run wrote none of its step outputs, left the outputs file as it was, and reports no verdict"
 
 case "$exit_code" in
     0)
-        notice "PASS — no blocking findings (evaluation ${EVAL_UID})."
         log "imPAC tfgate: PASS (${EVAL_UID})"
+        notice "PASS — no blocking findings (evaluation ${EVAL_UID})."
         exit 0 ;;
     1)
-        annotate error "BLOCKED — ${blocked_count} blocking finding(s). Evaluation ${EVAL_UID}."
         log "imPAC tfgate: BLOCKED (${EVAL_UID}) — ${blocked_count} blocking finding(s)"
+        annotate error "BLOCKED — ${blocked_count} blocking finding(s). Evaluation ${EVAL_UID}."
         exit 1 ;;
     *)
         # exit_code 2 from the server means it completed but could not judge. Route it through

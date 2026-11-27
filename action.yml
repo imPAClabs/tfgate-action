@@ -111,10 +111,10 @@ inputs:
 
 outputs:
   verdict:
-    description: 'PASS or BLOCKED. Empty when no verdict was rendered (exit 2).'
+    description: 'PASS or BLOCKED. Empty when no verdict was rendered (exit 2). Unset, with every other output, in the exit-2 cases the README lists under "Outputs when the step exits 2".'
     value: ${{ steps.gate.outputs.verdict }}
   exit-code:
-    description: 'The gate exit code: 0 pass, 1 blocked, 2 tool error.'
+    description: 'The gate exit code: 0 pass, 1 blocked, 2 tool error. Unset, with every other output, in the exit-2 cases the README lists under "Outputs when the step exits 2" (the step itself exits 2).'
     value: ${{ steps.gate.outputs.exit-code }}
   report-path:
     description: 'Path to the JSON report written into the workspace.'
