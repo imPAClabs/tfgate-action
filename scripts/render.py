@@ -9,6 +9,10 @@ Called by scripts/gate.sh with everything passed through the environment. Writes
   GATE_ANNOTATIONS   ::error workflow commands, one per blocking finding
   GATE_SUMMARY       shell-sourceable verdict/exit_code/counts for gate.sh
 
+Every one of them is written with the credentials the client holds replaced (see Redaction).
+`render.py --redact FILE` applies the same redaction to a response file in place; gate.sh runs
+it on every response body as it lands.
+
 Exit codes:
   0   files written, GATE_SUMMARY holds a valid verdict
   9   the response is COMPLETE but violates the response contract (gate.sh turns this into the
@@ -31,10 +35,15 @@ Python 3 standard library only: jq is not preinstalled on every runner image and
 JSON parser inside a security gate is how the gate becomes the flaky step everyone disables.
 """
 
+import decimal
 import json
+import math
 import os
 import re
+import shlex
+import string
 import sys
+from urllib.parse import quote, quote_plus
 
 # Severity ordering, most severe first, for stable annotation ordering.
 SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
@@ -190,7 +199,16 @@ def escape_property(value):
 
 
 def escape_data(value):
+    """Workflow-command message escaping, so the message cannot end the command and start another.
+    gate.sh's escape_data applies the same rule to the annotations it writes."""
     return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def single_line(value):
+    """GitLab parses nothing in the log, but an annotation is still one line: each line break (CRLF,
+    CR or LF) becomes a space, so a message cannot print what looks like a second annotation.
+    gate.sh's single_line applies the same rule."""
+    return re.sub(r"\r\n|\r|\n", " ", value)
 
 
 def flatten_observed(observed):
@@ -335,7 +353,7 @@ def annotation_for(finding, resolver):
     # both providers regardless.
     if os.environ.get("GATE_CI") == "gitlab":
         location = "{0}:{1}: ".format(path, line) if path else ""
-        return "imPAC tfgate [error]: {0}{1}".format(location, message), anchored
+        return single_line("imPAC tfgate [error]: {0}{1}".format(location, message)), anchored
 
     return "::error {0}::{1}".format(",".join(props), escape_data(message)), anchored
 
@@ -438,23 +456,202 @@ def enrich_sarif(sarif, resolver):
 
 
 # =================================================================================================
+# Credentials: the intake contract and the redaction gate.sh's CREDENTIALS block describes.
+#
+# The redaction replaces each held credential by [REDACTED] in every form a response could echo or
+# a reader decode back. The passes on decoded JSON (each response as it lands, and again after each
+# decode here) match inside a string that is itself a JSON document, and replace a number that would
+# print as a held value; the final pass matches the exact text about to be written.
+# =================================================================================================
+
+PLACEHOLDER = "[REDACTED]"
+CREDENTIAL_CHARACTERS = frozenset(string.ascii_letters + string.digits + "._~-")
+CREDENTIAL_MIN_LENGTH = 16
+
+
+def header_token(environ):
+    """The access token in the header file gate.sh writes, or ""."""
+    header = environ.get("GATE_REDACT_HEADER", "")
+    if header and os.path.exists(header):
+        with open(header) as fh:
+            line = fh.read()
+        if line.startswith("Authorization: Bearer ") and line.endswith("\n"):
+            return line[len("Authorization: Bearer "):-1]
+    return ""
+
+
+def fixed_text(environ):
+    """The text this action writes on its own: the whole of gate.sh and render.py (every literal
+    either can write is part of it), the GitLab dotenv names gate.sh builds from its output names,
+    and this run's stop-commands token, alone and after each word gate.sh writes in front of it."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    texts = []
+    for name in ("gate.sh", "render.py"):
+        with open(os.path.join(here, name), encoding="utf-8") as fh:
+            texts.append(fh.read())
+    texts += ["GATE_" + name.upper().replace("-", "_") for name in re.findall(r'emit_output "([a-z-]+)"', texts[0])]
+    token = environ.get("GATE_CMD_TOKEN", "")
+    texts += [token] + [word + token for word in re.findall(r"([A-Za-z0-9._~-]*)\$\{CMD_TOKEN\}", texts[0])]
+    return "\n".join(texts)
+
+
+def credential_accepted(value, strict, fixed):
+    """The intake contract for one value. strict: the V2 client_id and secret, and the access
+    token. Not strict: a V1 key, whose issuance this client cannot see, so only the rules every
+    header value meets apply to it, and the collision rule."""
+    if strict:
+        shaped = len(value) >= CREDENTIAL_MIN_LENGTH and set(value) <= CREDENTIAL_CHARACTERS
+    else:
+        shaped = not any(c.isspace() or not c.isprintable() for c in value)
+    return shaped and value not in fixed
+
+
+def check_credentials(environ):
+    """gate.sh's exit status for the intake contract: 0 when every held value meets it, 3 when the
+    key does not, 4 when the access token does not, 5 for a V2 key with an empty part. A key with a
+    colon is a V2 key, <client_id>:<secret>, by the rule gate.sh picks the auth mode with."""
+    fixed = fixed_text(environ)
+    key = environ.get("GATE_REDACT_KEY", "")
+    if ":" in key:
+        parts = key.split(":", 1)
+        if not all(parts):
+            return 5
+        if not all(credential_accepted(part, True, fixed) for part in parts):
+            return 3
+    elif key and not credential_accepted(key, False, fixed):
+        return 3
+    token = header_token(environ)
+    if token and not credential_accepted(token, True, fixed):
+        return 4
+    return 0
+
+
+def held_values(environ):
+    """Every form of every held credential a response could echo or a reader could decode back: as
+    written, URL-encoded, JSON-escaped, repr-escaped, and escaped as a workflow-command message or
+    property. The held credentials are the key as a whole, a V2 key's secret and the access token;
+    a V2 key's client_id on its own is an identifier, not one of them. Longest first, so the whole
+    key is replaced before the secret inside it."""
+    key = environ.get("GATE_REDACT_KEY", "")
+    held = [key, key.split(":", 1)[1] if ":" in key else "", header_token(environ)]
+    values = set()
+    for value in held:
+        if value:
+            values.update((value, quote(value, safe=""), quote_plus(value), json.dumps(value)[1:-1],
+                           repr(value)[1:-1], escape_data(value), escape_property(value)))
+    return sorted(values, key=len, reverse=True)
+
+
+def number_forms(number):
+    """How a JSON number gets written out: repr (Python's str and json.dumps), and for a finite
+    float its integer part (int()), fixed point ("%f") and its shortest digits in fixed point (as
+    JavaScript and most JSON tools print it). 1.5e3 is 1500.0 in the first form and 1500 in the
+    integer and shortest forms."""
+    forms = [repr(number)]
+    if isinstance(number, float) and math.isfinite(number):
+        forms += [str(int(number)), format(number, "f"), format(decimal.Decimal(repr(number)), "f")]
+    return forms
+
+
+class Redactor:
+    def __init__(self, values):
+        # The intake contract keeps every held value out of the action's own text, the placeholder
+        # included; one inside the placeholder could not be hidden by it, so it stops the pass.
+        if any(value in PLACEHOLDER for value in values):
+            raise ValueError("a held value is part of the placeholder")
+        self.values = values
+
+    def text(self, text):
+        """The text with every held value replaced. Replaced again while one is left, since a
+        placeholder beside the text around it can spell one ("[REDACTED]" then "x" spells a value
+        "D]x"); if one is still left after four rounds, the whole text is withheld."""
+        for _ in range(4):
+            if not any(value in text for value in self.values):
+                return text
+            for value in self.values:
+                text = text.replace(value, PLACEHOLDER)
+        return PLACEHOLDER if any(value in text for value in self.values) else text
+
+    def value(self, node):
+        """A decoded JSON value, cleaned in every key and string. A string holding a JSON document
+        is decoded and cleaned too, and re-encoded only when that changed it. A number that would
+        print as a held value becomes the placeholder (a string)."""
+        if isinstance(node, (int, float)) and not isinstance(node, bool):
+            if any(value in form for form in number_forms(node) for value in self.values):
+                return PLACEHOLDER
+            return node
+        if isinstance(node, str):
+            clean = self.text(node)
+            if clean.lstrip()[:1] in ("{", "["):
+                # The text pass can break the document (a number replaced in place), so the
+                # document as sent is decoded when the cleaned text no longer is one.
+                for candidate in (clean, node):
+                    try:
+                        inner = json.loads(candidate)
+                    except ValueError:
+                        continue
+                    cleaned = self.value(inner)
+                    return clean if cleaned == inner else self.text(json.dumps(cleaned))
+            return clean
+        if isinstance(node, list):
+            return [self.value(item) for item in node]
+        if isinstance(node, dict):
+            return {self.text(name): self.value(item) for name, item in node.items()}
+        return node
+
+    def document(self, text):
+        """JSON text (or any text), cleaned. Unchanged byte for byte when it held no credential."""
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return self.text(text)
+        clean = self.value(doc)
+        return self.text(text if clean == doc else json.dumps(clean))
+
+
+def redact_file(path):
+    """Clean a response file in place."""
+    with open(path, "rb") as fh:
+        text = fh.read().decode("utf-8", "surrogateescape")
+    out = Redactor(held_values(os.environ)).document(text)
+    if out != text:
+        with open(path, "wb") as fh:
+            fh.write(out.encode("utf-8", "surrogateescape"))
+
+
+def redact_stream(source, sink):
+    """The final pass for gate.sh: the exact bytes it is about to write, from source to sink in one
+    write. Nothing is written if the redaction fails."""
+    text = source.read().decode("utf-8", "surrogateescape")
+    out = Redactor(held_values(os.environ)).text(text)
+    sink.write(out.encode("utf-8", "surrogateescape"))
+    sink.flush()
+
+
+# =================================================================================================
 # Wiring
 # =================================================================================================
 
-def write_document(path, value):
-    """Write a server-returned document. Returns the path written, or None when there was nothing
-    to write."""
+def write_document(path, value, redact):
+    """Write a server-returned document, redacted. Returns the path written, or None when there
+    was nothing to write."""
     if value is None or not path:
         return None
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
+    if isinstance(value, str):
+        # Sent as a string: written as it was sent, unless it held a credential.
+        text = redact.document(value)
+        text = text if text.endswith("\n") else text + "\n"
+    else:
+        text = json.dumps(value, indent=2) + "\n"
+    # The final pass, on the exact text: a change here means the JSON encoding itself spells a held
+    # value (a \u escape beside the text after it), so the document is not written at all.
+    if redact.text(text) != text:
+        refuse("{0} was not written: encoded as JSON it would spell a held credential".format(path))
     with open(path, "w") as fh:
-        if isinstance(value, str):
-            fh.write(value if value.endswith("\n") else value + "\n")
-        else:
-            json.dump(value, fh, indent=2)
-            fh.write("\n")
+        fh.write(text)
     return path
 
 
@@ -483,14 +680,15 @@ def refuse(message):
 
 
 def main():
+    redact = Redactor(held_values(os.environ))
     with open(os.environ["GATE_STATUS_FILE"]) as fh:
-        doc = json.load(fh)
+        doc = redact.value(json.load(fh))
 
-    report = as_mapping(doc.get("report"))
+    report = redact.value(as_mapping(doc.get("report")))
     sarif = doc.get("sarif")
     if isinstance(sarif, str):
         try:
-            sarif = json.loads(sarif)
+            sarif = redact.value(json.loads(sarif))
         except ValueError:
             pass
 
@@ -507,18 +705,18 @@ def main():
 
     enriched = enrich_sarif(sarif, resolver) if isinstance(sarif, dict) else 0
 
-    report_path = write_document(os.environ["GATE_REPORT_PATH"], doc.get("report"))
-    sarif_path = write_document(os.environ["GATE_SARIF_PATH"], sarif)
+    report_path = write_document(os.environ["GATE_REPORT_PATH"], doc.get("report"), redact)
+    sarif_path = write_document(os.environ["GATE_SARIF_PATH"], sarif, redact)
 
-    # The console text is the SERVER's rendering, reproduced byte for byte.
+    # The console text is the SERVER's rendering, reproduced byte for byte. Each file gets the final
+    # pass on its exact text.
     console = doc.get("console")
     with open(os.environ["GATE_CONSOLE"], "w") as fh:
         if isinstance(console, str) and console:
-            fh.write(console if console.endswith("\n") else console + "\n")
+            fh.write(redact.text(console if console.endswith("\n") else console + "\n"))
 
     with open(os.environ["GATE_ANNOTATIONS"], "w") as fh:
-        for line in lines:
-            fh.write(line + "\n")
+        fh.write(redact.text("".join(line + "\n" for line in lines)))
 
     # THE VERDICT IS THE SERVER'S and this client refuses to invent one. A COMPLETE response with
     # no verdict, no usable exit_code, or a verdict that contradicts its own exit_code is
@@ -545,19 +743,30 @@ def main():
     if findings_count is None and isinstance(report.get("findings"), list):
         findings_count = len(report["findings"])
 
-    # Sourced by gate.sh, so every value is single-quoted: a path can contain anything, and an
-    # unquoted assignment would be re-evaluated by the shell.
+    # Sourced by gate.sh, so every value goes through shlex.quote: a path can contain anything (a
+    # quote, $(...), a newline), and the shell must read it back as that string and nothing more.
+    summary = (
+        ("verdict", verdict),
+        ("exit_code", exit_code),
+        ("blocked_count", blocked_count if blocked_count is not None else len(blocking)),
+        ("findings_count", findings_count if findings_count is not None else ""),
+        ("annotation_count", len(lines)),
+        ("anchored_count", anchored),
+        ("sarif_enriched_count", enriched),
+        ("report_path", report_path or ""),
+        ("sarif_path", sarif_path or ""),
+    )
     with open(os.environ["GATE_SUMMARY"], "w") as fh:
-        fh.write("verdict='{0}'\n".format(verdict))
-        fh.write("exit_code='{0}'\n".format(exit_code))
-        fh.write("blocked_count='{0}'\n".format(blocked_count if blocked_count is not None else len(blocking)))
-        fh.write("findings_count='{0}'\n".format(findings_count if findings_count is not None else ""))
-        fh.write("annotation_count='{0}'\n".format(len(lines)))
-        fh.write("anchored_count='{0}'\n".format(anchored))
-        fh.write("sarif_enriched_count='{0}'\n".format(enriched))
-        fh.write("report_path='{0}'\n".format(report_path or ""))
-        fh.write("sarif_path='{0}'\n".format(sarif_path or ""))
+        for name, value in summary:
+            fh.write("{0}={1}\n".format(name, shlex.quote(str(value))))
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--redact"]:
+        redact_file(sys.argv[2])
+    elif sys.argv[1:] == ["--redact-text"]:
+        redact_stream(sys.stdin.buffer, sys.stdout.buffer)
+    elif sys.argv[1:] == ["--check-credentials"]:
+        sys.exit(check_credentials(os.environ))
+    else:
+        main()

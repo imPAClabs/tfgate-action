@@ -32,6 +32,20 @@ unchanged. On V2 the admin's default *block-on* is a floor: the server applies t
 and the pipeline's `block-on`, so a pipeline can tighten the gate but never loosen it. If your
 deployment restricts inbound traffic by IP (WAF allowlist), your runners' egress IPs must be on it.
 
+**TLS.** `api-url`, `token-url` and the upload URL the server hands back must be `https://`. Plain
+`http://` is accepted only to `localhost`, `127.0.0.1` or `[::1]`, for a stack on the runner itself.
+A URL carrying a user name or password, or one that does not parse, is refused without being
+printed. Any of these is exit 2 before sending to that URL.
+
+**Credentials.** The key is checked before anything is written or sent, and each access token
+before it is used. A V2 key's client_id and secret, and the access token, must each be at least 16
+characters from `A-Z a-z 0-9 . _ ~ -`, as minted Pipeline Keys and Keycloak tokens are. A V1 key must
+not contain a space, a line break or a control character. No credential may be part of the text the
+action writes itself (its messages, its output names, `[REDACTED]`). A key or token that fails is
+exit 2 with a fixed message that does not show it, and nothing is sent with it. A V1 key is sent
+without the line breaks at its end (a secret saved with a final newline). Any other space or line
+break fails, and so does a V2 key with a trailing newline: store the key exactly as it was issued.
+
 ---
 
 ## GitHub Actions
@@ -75,7 +89,7 @@ annotations still carry the whole verdict.
 
 | Input | Required | Default | Description |
 |---|---|---|---|
-| `api-url` | yes | — | Base URL of your imPAC deployment. The action appends the `/it/v3/gate/*` paths itself. |
+| `api-url` | yes | — | Base URL of your imPAC deployment; must be https (see TLS above). The action appends the gate paths itself. |
 | `pipeline-key` | yes | — | `CI_SCANNER`-scoped imPAC pipeline key. Pass from a secret. V2 keys are `<client_id>:<secret>`. |
 | `token-url` | no | `<api-url>/realms/impac/protocol/openid-connect/token` | V2 only. Token endpoint for the pipeline key; must be https. |
 | `plan-json` | yes | — | Path to `terraform show -json` output. |
@@ -98,8 +112,8 @@ blocking finding outside the scoped frameworks still blocks.
 
 | Output | Description |
 |---|---|
-| `verdict` | `PASS` or `BLOCKED`. Empty when no verdict was rendered (exit 2). |
-| `exit-code` | `0`, `1` or `2` — see [Exit codes](#exit-codes). |
+| `verdict` | `PASS` or `BLOCKED`. Empty when no verdict was rendered (exit 2). Not written, nor is any other output, in the exit-2 cases listed under [Outputs when the step exits 2](#how-failures-are-reported). |
+| `exit-code` | `0`, `1` or `2` — see [Exit codes](#exit-codes). Not written in those same cases; the step itself exits 2. |
 | `report-path` | Path to the JSON report written into the workspace. |
 | `sarif-path` | Path to the SARIF report written into the workspace. |
 
@@ -166,16 +180,49 @@ you override `image`, keep `python3` and `curl` available — the client exits w
 rather than passing when either is missing.
 
 GitLab's `include:` pulls YAML and nothing else, so the template fetches `scripts/gate.sh` and
-`scripts/render.py` from the pinned ref and verifies them against `scripts/SHA256SUMS.txt` before
-running. A digest mismatch is TOOL ERROR (exit 2), never a pass. The check applies to mirrors too,
-so a mirror cannot substitute different bytes without failing closed.
+`scripts/render.py` from the pinned ref and checks them against `scripts/SHA256SUMS.txt` before
+running. A digest mismatch is TOOL ERROR (exit 2), never a pass. The manifest comes from the same
+place as the scripts, so the check proves the three files belong together (a truncated or mixed
+download fails closed), not where they came from: whoever controls what `IMPAC_CLIENT_BASE` serves
+at `IMPAC_CLIENT_REF` can replace all three consistently. Pin a tag, and point a mirror only at a
+source you control.
 
 ---
 
 ## How failures are reported
 
 **The job log.** tfgate prints the server's own console rendering of the verdict, byte for byte,
-so a verdict read in CI is identical to the same plan evaluated in the imPAC console.
+so a verdict read in CI is identical to the same plan evaluated in the imPAC console, except that
+the pipeline key, its secret and the access token never appear: everything the action
+writes to the log, an annotation, `report.json`, `report.sarif`, a step output or the GitLab dotenv
+file is checked as the exact text about to be written, and each of them becomes `[REDACTED]`
+wherever it would appear, including as a number the server sent (a secret of digits returned as
+`1.234567890123456e15`) and inside a report or SARIF sent as a JSON string. A log line that cannot
+be checked (`python3` cannot run) is replaced by one saying a message was withheld. A step output
+or dotenv line is written only when the check leaves it unchanged; otherwise it is withheld, a fixed
+line names it, and the step exits 2 (see the outputs paragraph below). A `report.json` or
+`report.sarif` whose JSON encoding would spell a credential is not written, and the step exits 2.
+The token endpoint's response is never printed.
+And on GitHub, text the action did not write itself (the console rendering, server messages, paths)
+is printed with workflow commands switched off (`::stop-commands::`), and annotation messages are
+escaped, so a response cannot add annotations or other commands of its own.
+
+**Outputs when the step exits 2.** The outputs are published once per run, whole or not at all: the
+outputs file's contents and the new outputs go to a new file beside it, which is compared with what
+was meant and then renamed over the outputs file. A run that exits 2 never writes `PASS` or exit
+code `0`. It writes one of two things:
+
+- An empty `verdict` and `exit-code` `2`: after a tool error other than those below, and after a
+  server `exit_code` of 2 (which writes the other four outputs too).
+- Nothing, with the outputs file left exactly as it was: when an output is withheld; when the new
+  file cannot be written whole and renamed (a full disk, a file-size limit, a directory the step
+  cannot write to); and after three errors on which the action exits without writing outputs, an
+  unknown `ci-provider`, no random token from `/dev/urandom` (GitHub), and no temporary directory.
+
+Outputs that were in the file before the run are not removed. The outputs file (the dotenv file on
+GitLab) must be a regular file the step can read and write, or not exist yet, in a directory the
+step can write to. A symlink, a directory or any other kind of file is refused (exit 2), except
+`/dev/null`, to which nothing is written.
 
 **Inline annotations (GitHub).** Every blocking finding is emitted as an `::error` workflow command
 with `file=` and `line=`, so findings land on the changed lines of a pull-request diff. Each
